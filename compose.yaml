@@ -1,6 +1,6 @@
 services:
   app:
-    image: nakhliebnik:local
+    image: es-ip-sentinel:local
     build:
       context: .
     restart: unless-stopped
@@ -11,7 +11,7 @@ services:
       unbound:
         condition: service_started
     environment:
-      DATABASE_URL: "postgresql://nakhliebnik:${POSTGRES_PASSWORD:?Set an URL-safe POSTGRES_PASSWORD in .env}@postgres:5432/nakhliebnik"
+      DATABASE_URL: "postgresql://es-ip-sentinel:${POSTGRES_PASSWORD:?Set an URL-safe POSTGRES_PASSWORD in .env}@postgres:5432/es-ip-sentinel"
       DNS_RESOLVER: unbound:5353
       BIND_ADDRESS: 0.0.0.0:8080
       STATIC_DIR: /app/static
@@ -40,7 +40,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_DB: nakhliebnik
+      POSTGRES_DB: es-ip-sentinel
       POSTGRES_PASSWORD: "${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}"
       APP_DB_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
     command:
@@ -69,7 +69,7 @@ services:
       start_period: 15s
 
   unbound:
-    image: nakhliebnik-unbound:local
+    image: es-ip-sentinel-unbound:local
     build:
       context: ./unbound
     restart: unless-stopped

@@ -1,4 +1,4 @@
-# Нахлєбнік — зафіксований контекст
+# es-ip-sentinel — зафіксований контекст
 
 Do not silently replace agreed architectural decisions:
 - Rust + Actix Web, PostgreSQL, HTML/CSS/Vanilla JS. No Axum, SQLite, Angular, React, or Node.js in runtime.

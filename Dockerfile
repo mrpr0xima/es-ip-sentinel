@@ -14,10 +14,10 @@ RUN set -eux; \
     esac; \
     rustup target add "$target"; \
     if [ -f Cargo.lock ]; then cargo build --locked --release --target "$target"; else cargo build --release --target "$target"; fi; \
-    mkdir -p /out; cp "target/$target/release/nakhliebnik" /out/nakhliebnik; \
+    mkdir -p /out; cp "target/$target/release/es-ip-sentinel" /out/es-ip-sentinel; \
     echo "$target" > /out/target; \
-    if readelf -l /out/nakhliebnik | grep -q INTERP; then echo "Dynamic interpreter detected"; exit 1; fi; \
-    if readelf -d /out/nakhliebnik | grep -q NEEDED; then echo "Dynamic shared library detected"; exit 1; fi
+    if readelf -l /out/es-ip-sentinel | grep -q INTERP; then echo "Dynamic interpreter detected"; exit 1; fi; \
+    if readelf -d /out/es-ip-sentinel | grep -q NEEDED; then echo "Dynamic shared library detected"; exit 1; fi
 
 FROM build AS test
 RUN cargo test --locked --target "$(cat /out/target)"
@@ -26,9 +26,9 @@ FROM alpine:3.25.1 AS runtime
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
 WORKDIR /app
-COPY --from=build /out/nakhliebnik /app/nakhliebnik
+COPY --from=build /out/es-ip-sentinel /app/es-ip-sentinel
 COPY static /app/static
 ENV BIND_ADDRESS=0.0.0.0:8080 STATIC_DIR=/app/static
 USER 10001:10001
 EXPOSE 8080
-ENTRYPOINT ["/app/nakhliebnik"]
+ENTRYPOINT ["/app/es-ip-sentinel"]

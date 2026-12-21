@@ -1,4 +1,4 @@
-# Нахлєбнік — MVP моніторингу IP / DNSBL
+# es-ip-sentinel — MVP моніторингу IP / DNSBL
 
 Внутрішня служба моніторингу репутації приблизно 200 IP-адрес. Перевірки зазвичай раз на годину, незалежні інтервали для кожного списку. Ніяких платних API за замовчуванням, клієнтських порталів чи автоматичної зупинки розсилок.
 
@@ -39,16 +39,16 @@ Dockerfile використовує нативну цільову архітек
 
 ```sh
 sh scripts/lock.sh
-docker build --target test -t nakhliebnik-test .
+docker build --target test -t es-ip-sentinel-test .
 # На машині з налаштованим Buildx і доступом до registry:
-IMAGE=registry.example.com/team/nakhliebnik TAG=0.1.0 sh scripts/build-multiarch.sh
+IMAGE=registry.example.com/team/es-ip-sentinel TAG=0.1.0 sh scripts/build-multiarch.sh
 ```
 
 На дешевому ARM64-хості компілювати Rust не потрібно, якщо образи вже опубліковано:
 
 ```sh
-export APP_IMAGE=registry.example.com/team/nakhliebnik:0.1.0
-export UNBOUND_IMAGE=registry.example.com/team/nakhliebnik-unbound:0.1.0
+export APP_IMAGE=registry.example.com/team/es-ip-sentinel:0.1.0
+export UNBOUND_IMAGE=registry.example.com/team/es-ip-sentinel-unbound:0.1.0
 docker compose -f compose.yaml -f compose.prebuilt.yaml pull
 docker compose -f compose.yaml -f compose.prebuilt.yaml up -d --no-build
 ```
@@ -136,7 +136,7 @@ docker compose exec unbound dig @127.0.0.1 -p 5353 . NS +dnssec
 
 ```sh
 umask 077
-docker compose exec -T postgres pg_dump -U postgres -d nakhliebnik -Fc > nakhliebnik.dump
+docker compose exec -T postgres pg_dump -U postgres -d es-ip-sentinel -Fc > es-ip-sentinel.dump
 ```
 
 Не виконувати `docker compose down -v`, якщо потрібні історія та налаштування. Міграції виконує app під час запуску.

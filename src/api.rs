@@ -49,7 +49,7 @@ pub fn configure(cfg:&mut web::ServiceConfig) {
         .route("/history",web::get().to(history))
         .route("/events",web::get().to(events))
         .service(web::scope("").guard(actix_web::guard::fn_guard(|ctx| {
-            ctx.head().headers.get("x-nakhliebnik").and_then(|v|v.to_str().ok())==Some("1")
+            ctx.head().headers.get("x-es-ip-sentinel").and_then(|v|v.to_str().ok())==Some("1")
         }))
         .route("/providers",web::post().to(save_provider))
         .route("/blocklists",web::post().to(save_blocklist))

@@ -26,7 +26,7 @@ const server=http.createServer(async(req,res)=>{
  if(u.pathname==="/api/history")return send(history);
  if(u.pathname==="/api/events")return send(events);
  if(req.method==="POST"&&u.pathname.startsWith("/api/")){
-  assert.equal(req.headers["x-nakhliebnik"],"1");
+  assert.equal(req.headers["x-es-ip-sentinel"],"1");
   let data="";for await(const chunk of req)data+=chunk;
   const body=data?JSON.parse(data):null;received.push([u.pathname,body]);
   if(u.pathname==="/api/ips"){fixture.ips.push({...body,id:2,archived_at:null});return send({id:2})}

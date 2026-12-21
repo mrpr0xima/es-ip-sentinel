@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 docker compose config --quiet
-docker build --target test --tag nakhliebnik-test .
+docker build --target test --tag es-ip-sentinel-test .
 docker compose up -d --build --wait
 port=$(sed -n 's/^APP_PORT=//p' .env | head -1)
 curl -fsS "http://127.0.0.1:${port:-8080}/api/health"
