@@ -1,0 +1,6 @@
+# Use images produced by scripts/build-multiarch.sh. Pass --no-build to compose up.
+services:
+  app:
+    image: "${APP_IMAGE:?Set APP_IMAGE to a published multi-arch image}"
+  unbound:
+    image: "${UNBOUND_IMAGE:?Set UNBOUND_IMAGE to a published multi-arch image}"

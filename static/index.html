@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Нахлєбнік — DNSBL моніторинг</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">N</span><div><strong>Нахлєбнік</strong><small>DNSBL моніторинг</small></div></div>
+    <nav aria-label="Головне меню">
+      <button class="nav active" data-page="dashboard">Огляд</button>
+      <button class="nav" data-page="ips">IP-адреси</button>
+      <button class="nav" data-page="providers">Провайдери</button>
+      <button class="nav" data-page="history">Історія перевірок</button>
+      <button class="nav" data-page="events">Події <span id="event-count"></span></button>
+    </nav>
+    <div class="sidebar-footer"><span id="connection" class="connection">Підключення…</span><small>Внутрішній сервіс · v0.1</small></div>
+  </aside>
+  <main>
+    <header class="topbar">
+      <div><h1 id="page-title">Огляд</h1><p id="page-description">Стан IP-адрес у DNSBL</p></div>
+      <button id="refresh" class="button secondary">Оновити</button>
+    </header>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+    <section id="content" aria-label="Вміст сторінки"><p class="muted">Завантаження даних…</p></section>
+  </main>
+</div>
+<dialog id="editor">
+  <form id="editor-form">
+    <div class="dialog-header"><h2 id="editor-title">Редагування</h2><button type="button" class="icon-button" id="cancel-top" aria-label="Закрити">×</button></div>
+    <div id="fields" class="fields"></div>
+    <div id="form-error" role="alert" hidden></div>
+    <div class="dialog-footer"><button type="button" class="button secondary" id="cancel">Скасувати</button><button type="submit" class="button primary" id="save">Зберегти</button></div>
+  </form>
+</dialog>
+</body>
+</html>

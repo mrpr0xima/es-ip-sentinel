@@ -1,0 +1,106 @@
+services:
+  app:
+    image: nakhliebnik:local
+    build:
+      context: .
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      unbound:
+        condition: service_started
+    environment:
+      DATABASE_URL: "postgresql://nakhliebnik:${POSTGRES_PASSWORD:?Set an URL-safe POSTGRES_PASSWORD in .env}@postgres:5432/nakhliebnik"
+      DNS_RESOLVER: unbound:5353
+      BIND_ADDRESS: 0.0.0.0:8080
+      STATIC_DIR: /app/static
+      RUST_LOG: "info,sqlx=warn,hickory_resolver=off,hickory_proto=off"
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    networks:
+      - database
+      - resolver
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: nakhliebnik
+      POSTGRES_PASSWORD: "${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}"
+      APP_DB_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    command:
+      - postgres
+      - -c
+      - shared_buffers=32MB
+      - -c
+      - max_connections=20
+      - -c
+      - work_mem=1MB
+      - -c
+      - maintenance_work_mem=16MB
+      - -c
+      - effective_cache_size=128MB
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./postgres/init-app-role.sh:/docker-entrypoint-initdb.d/01-app-role.sh:ro
+    networks:
+      - database
+    shm_size: 64mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  unbound:
+    image: nakhliebnik-unbound:local
+    build:
+      context: ./unbound
+    restart: unless-stopped
+    init: true
+    networks:
+      - resolver
+    read_only: true
+    volumes:
+      - trustanchor:/var/lib/unbound
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "dig @127.0.0.1 -p 5353 . NS +short +time=4 +tries=1 | grep -q ."]
+      interval: 60s
+      timeout: 6s
+      retries: 3
+      start_period: 30s
+
+networks:
+  database:
+    internal: true
+  resolver:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.53.0/24
+
+volumes:
+  pgdata:
+  trustanchor:

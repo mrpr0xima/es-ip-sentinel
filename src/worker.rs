@@ -1,0 +1,241 @@
+use crate::{dns::{self, Outcome, Rule}, AppState};
+use anyhow::Result;
+use futures::{stream, StreamExt};
+use serde_json::Value;
+use sqlx::{FromRow, PgPool};
+use std::{collections::{HashMap, BTreeMap}, net::IpAddr, sync::Arc, time::{Duration, Instant}};
+
+const LOCK_ID: i64 = 834_526_108;
+const BATCH_SIZE: i64 = 16;
+const CONCURRENCY: usize = 4;
+const HEALTH_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ListConfig {
+    pub id: i64,
+    pub provider_id: i64,
+    pub endpoint: String,
+    pub timeout_ms: i32,
+    pub max_retries: i32,
+    pub interval_seconds: i32,
+    pub settings: Value,
+}
+#[derive(Clone, Debug, FromRow)]
+struct Target {
+    ip_id: i64,
+    blocklist_id: i64,
+    ip_address: String,
+    next_check_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone)]
+struct Prepared {
+    zone: String,
+    list: ListConfig,
+    rules: Vec<Rule>,
+}
+
+struct HealthCache {
+    fingerprint: String,
+    tested_at: Instant,
+    ok: bool,
+}
+
+pub async fn get_list(pool: &PgPool, id: i64) -> Result<ListConfig> {
+    Ok(sqlx::query_as::<_,ListConfig>("SELECT id,provider_id,endpoint,timeout_ms,max_retries,interval_seconds,settings FROM blocklists WHERE id=$1")
+        .bind(id).fetch_one(pool).await?)
+}
+
+async fn prepare(pool: &PgPool, list: ListConfig) -> Result<Prepared> {
+    let values = sqlx::query_as::<_,(String,Value)>("SELECT key,value FROM provider_settings WHERE provider_id=$1")
+        .bind(list.provider_id).fetch_all(pool).await?.into_iter().collect::<HashMap<_,_>>();
+    let zone = dns::resolve_zone(&list.endpoint,&values)?;
+    let rules = sqlx::query_as::<_,Rule>("SELECT id,response_type,code,name,description,result_type,severity,notify FROM response_codes WHERE blocklist_id=$1 AND enabled")
+        .bind(list.id).fetch_all(pool).await?;
+    Ok(Prepared { zone,list,rules })
+}
+
+async fn record_health(pool: &PgPool, list_id: i64, status: &str, message: &str) -> Result<()> {
+    sqlx::query("INSERT INTO blocklist_health (blocklist_id,status,message) VALUES($1,$2,$3) ON CONFLICT(blocklist_id) DO UPDATE SET status=excluded.status,message=excluded.message,checked_at=now()")
+        .bind(list_id).bind(status).bind(message).execute(pool).await?;
+    Ok(())
+}
+
+/// A manual test uses the DB configuration. It does not query every monitored IP.
+pub async fn test_list(state: &AppState, id: i64) -> Result<serde_json::Value> {
+    let list = get_list(&state.pool,id).await?;
+    let (status,message) = match prepare(&state.pool,list).await {
+        Ok(p) => match dns::positive_test(&state.resolver,&p.zone,&p.list.settings,p.list.timeout_ms).await {
+            Ok(Some(true)) => ("healthy","Expected positive DNSBL response received."),
+            Ok(Some(false)) => ("failed","Expected positive response not received."),
+            Ok(None) => ("not_configured","Configure test_positive_ip and test_expected_codes first."),
+            Err(_) => ("config_error","Invalid test configuration."),
+        },
+        Err(_) => ("config_error","Missing or invalid provider settings."),
+    };
+    record_health(&state.pool,id,status,message).await?;
+    Ok(serde_json::json!({"status":status,"message":message}))
+}
+
+pub async fn seed_states(pool: &PgPool) -> Result<()> {
+    // Spread new (IP, list) pairs over their configured interval.
+    sqlx::query("INSERT INTO ip_blocklist_state(ip_id,blocklist_id,next_check_at)
+      SELECT i.id,b.id,now() + (random() * b.interval_seconds) * interval '1 second'
+      FROM monitored_ips i CROSS JOIN blocklists b JOIN providers p ON p.id=b.provider_id
+      WHERE i.enabled AND i.archived_at IS NULL AND p.enabled AND b.enabled
+        AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4) OR (b.target_type='ipv6' AND family(i.ip_address)=6))
+      ON CONFLICT (ip_id,blocklist_id) DO NOTHING").execute(pool).await?;
+    Ok(())
+}
+
+pub async fn run(state: AppState) {
+    loop {
+        match acquire_and_run(&state).await {
+            Ok(()) => tracing::info!("Scheduler lock held by another instance; waiting"),
+            Err(_) => tracing::warn!("Scheduler or database unavailable; will retry"),
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+async fn acquire_and_run(state: &AppState) -> Result<()> {
+    let mut connection=state.pool.acquire().await?;
+    let locked: bool=sqlx::query_scalar("SELECT pg_try_advisory_lock($1)").bind(LOCK_ID).fetch_one(&mut *connection).await?;
+    if !locked { return Ok(()); }
+    tracing::info!("Scheduler acquired leader lock");
+    let mut health: HashMap<i64,HealthCache> = HashMap::new();
+    loop {
+        // Verify the dedicated leader connection remains live.
+        if sqlx::query("SELECT 1").execute(&mut *connection).await.is_err() {
+            // Close the session rather than returning a potentially locked session to the pool.
+            let _=connection.close().await;
+            return Err(anyhow::anyhow!("Scheduler lost leader connection"));
+        }
+        if let Err(e)=tick(state,&mut health).await {
+            // Do not log database payloads, key placeholders or DNS question names.
+            tracing::warn!(error_type=%std::any::type_name_of_val(&e),"Scheduler iteration failed");
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>) -> Result<()> {
+    seed_states(&state.pool).await?;
+    let targets=sqlx::query_as::<_,Target>("SELECT s.ip_id,s.blocklist_id,host(i.ip_address) AS ip_address,s.next_check_at
+      FROM ip_blocklist_state s JOIN monitored_ips i ON i.id=s.ip_id JOIN blocklists b ON b.id=s.blocklist_id JOIN providers p ON p.id=b.provider_id
+      WHERE s.next_check_at <= now() AND i.enabled AND i.archived_at IS NULL AND b.enabled AND p.enabled
+      AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4) OR (b.target_type='ipv6' AND family(i.ip_address)=6))
+      ORDER BY b.priority ASC,s.next_check_at ASC LIMIT $1")
+      .bind(BATCH_SIZE).fetch_all(&state.pool).await?;
+    let mut groups=BTreeMap::<i64,Vec<Target>>::new();
+    for t in targets { groups.entry(t.blocklist_id).or_default().push(t); }
+    for (list_id,targets) in groups {
+        let config=get_list(&state.pool,list_id).await?;
+        let prepared=match prepare(&state.pool,config.clone()).await {
+            Ok(p) => p,
+            Err(_) => {
+                record_health(&state.pool,list_id,"config_error","Provider settings or DNSBL zone are invalid.").await?;
+                for t in targets {
+                    persist(&state.pool,&t,&config,Outcome::error("config_error","Provider settings or DNSBL zone are invalid."),0,1).await?;
+                }
+                continue;
+            }
+        };
+        let fingerprint=format!("{}|{}|{}",prepared.zone,prepared.list.timeout_ms,prepared.list.settings);
+        let healthy=if let Some(entry) = health.get(&list_id).filter(|e| e.fingerprint==fingerprint && e.tested_at.elapsed()<HEALTH_TTL) { entry.ok } else {
+            let (ok,status,message)=match dns::positive_test(&state.resolver,&prepared.zone,&prepared.list.settings,prepared.list.timeout_ms).await {
+                Ok(Some(true)) => (true,"healthy","Expected positive response received."),
+                Ok(None) => (true,"not_configured","No positive test configured; negative answers are not independently verified."),
+                Ok(Some(false)) => (false,"failed","Positive control query failed; reputation checks paused."),
+                Err(_) => (false,"config_error","Invalid positive test configuration."),
+            };
+            record_health(&state.pool,list_id,status,message).await?;
+            health.insert(list_id,HealthCache { fingerprint,tested_at:Instant::now(),ok });
+            ok
+        };
+        if !healthy {
+            for t in targets {
+                persist(&state.pool,&t,&prepared.list,Outcome::error("provider_error","Provider positive control is failing; reputation was not updated."),0,1).await?;
+            }
+            continue;
+        }
+        let prepared=Arc::new(prepared);
+        let results=stream::iter(targets.into_iter().map(|t| {
+            let prepared=prepared.clone();
+            async move {
+                let start=Instant::now();
+                let (outcome,attempts)=check_one(&state.resolver,&t,&prepared).await;
+                let millis=start.elapsed().as_millis().min(i32::MAX as u128) as i32;
+                persist(&state.pool,&t,&prepared.list,outcome,millis,attempts).await
+            }
+        })).buffer_unordered(CONCURRENCY).collect::<Vec<_>>().await;
+        for result in results { result?; }
+    }
+    Ok(())
+}
+
+async fn check_one(resolver: &str, target: &Target, p: &Prepared) -> (Outcome,i32) {
+    let name=match target.ip_address.parse::<IpAddr>().ok().and_then(|ip| dns::make_qname(ip,&p.zone).ok()) {
+        Some(name)=>name,
+        None=>return (Outcome::error("config_error","Invalid IP or query name"),1),
+    };
+    let mut attempt=0;
+    loop {
+        attempt+=1;
+        let outcome=dns::interpret(dns::lookup(resolver,&name,p.list.timeout_ms).await,&p.rules);
+        if !outcome.should_retry() || attempt>p.list.max_retries { return (outcome,attempt); }
+        tokio::time::sleep(Duration::from_millis(500 * (1u64 << (attempt-1)))).await;
+    }
+}
+
+#[derive(FromRow)]
+struct Previous {
+    current_status: String,
+    last_result_type: Option<String>,
+    consecutive_errors: i32,
+}
+
+async fn persist(pool: &PgPool,target: &Target,list: &ListConfig,outcome: Outcome,duration_ms: i32,attempts: i32) -> Result<()> {
+    let mut tx=pool.begin().await?;
+    let previous=sqlx::query_as::<_,Previous>("SELECT current_status,last_result_type,consecutive_errors FROM ip_blocklist_state WHERE ip_id=$1 AND blocklist_id=$2 FOR UPDATE")
+        .bind(target.ip_id).bind(target.blocklist_id).fetch_one(&mut *tx).await?;
+    let result_id: i64=sqlx::query_scalar("INSERT INTO check_results(ip_id,blocklist_id,result_type,raw_response,duration_ms,error_message,attempts)
+        VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id")
+        .bind(target.ip_id).bind(target.blocklist_id).bind(&outcome.result_type).bind(&outcome.raw_response)
+        .bind(duration_ms).bind(&outcome.error_message).bind(attempts).fetch_one(&mut *tx).await?;
+    for code in &outcome.codes {
+        sqlx::query("INSERT INTO check_result_codes(check_result_id,response_code_id,response_type,code,name,description,result_type,severity,notify)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+            .bind(result_id).bind(code.rule_id).bind(&code.response_type).bind(&code.code).bind(&code.name)
+            .bind(&code.description).bind(&code.result_type).bind(&code.severity).bind(code.notify).execute(&mut *tx).await?;
+    }
+    let success=outcome.is_success();
+    let new_status=if success { outcome.result_type.as_str() } else { previous.current_status.as_str() };
+    let changed=previous.current_status!=new_status;
+    let errors=if success { 0 } else { previous.consecutive_errors.saturating_add(1) };
+    // Schedule from the prior planned time to preserve the spread, but skip missed intervals.
+    // Provider/unknown/config failures do not trigger extra rapid queries.
+    sqlx::query("UPDATE ip_blocklist_state SET current_status=$3,last_result_type=$4,last_checked_at=now(),
+        last_success_at=CASE WHEN $5 THEN now() ELSE last_success_at END,
+        last_changed_at=CASE WHEN $6 THEN now() ELSE last_changed_at END,
+        next_check_at=GREATEST($7::timestamptz + $8::int * interval '1 second',now()+interval '1 minute'),
+        consecutive_errors=$9,last_result_id=$10 WHERE ip_id=$1 AND blocklist_id=$2")
+        .bind(target.ip_id).bind(target.blocklist_id).bind(new_status).bind(&outcome.result_type)
+        .bind(success).bind(changed).bind(target.next_check_at.clone()).bind(list.interval_seconds).bind(errors).bind(result_id).execute(&mut *tx).await?;
+    let severity=if outcome.codes.iter().any(|c| c.notify&&c.severity=="critical") { "critical" }
+        else if outcome.codes.iter().any(|c| c.notify&&c.severity=="warning") { "warning" } else { "info" };
+    let event=if changed && (new_status=="listed" || previous.current_status=="listed") {
+        Some(("status_change",severity,format!("Reputation changed: {} → {}",previous.current_status,new_status)))
+    } else if !success && (previous.consecutive_errors==0 || previous.last_result_type.as_deref()!=Some(outcome.result_type.as_str())) {
+        Some(("check_error","warning",outcome.error_message.clone().unwrap_or_else(||"Check failed".into())))
+    } else if success && previous.consecutive_errors>0 {
+        Some(("check_recovered","info","Checks recovered.".into()))
+    } else { None };
+    if let Some((kind,severity,message))=event {
+        sqlx::query("INSERT INTO status_events(ip_id,blocklist_id,result_id,previous_status,new_status,kind,severity,message)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(target.ip_id).bind(target.blocklist_id).bind(result_id).bind(&previous.current_status)
+            .bind(new_status).bind(kind).bind(severity).bind(message).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
