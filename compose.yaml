@@ -55,11 +55,14 @@ services:
       - maintenance_work_mem=16MB
       - -c
       - effective_cache_size=128MB
+    ports:
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql
       - ./postgres/init-app-role.sh:/docker-entrypoint-initdb.d/01-app-role.sh:ro
     networks:
       - database
+      - database_admin
     shm_size: 64mb
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
@@ -86,13 +89,19 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD-SHELL", "dig @127.0.0.1 -p 5353 . NS +short +time=4 +tries=1 | grep -q ."]
+      test:
+        - CMD-SHELL
+        - >-
+          dig @127.0.0.1 -p 5353 . NS +short +time=4 +tries=1 |
+          grep -Eiq '^[a-m][.]root-servers[.]net[.]$$'
       interval: 60s
       timeout: 6s
       retries: 3
       start_period: 30s
 
 networks:
+  database_admin:
+    driver: bridge
   database:
     internal: true
   resolver:

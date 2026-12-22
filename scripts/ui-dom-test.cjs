@@ -33,7 +33,7 @@ vm.runInContext(fs.readFileSync(require("node:path").join(__dirname,"../static/a
  run('edit("setting",S.snapshot.settings[0])');
  assert.equal(d.getElementById("field-value").value,"");
  await d.getElementById("editor-form").listeners.submit({preventDefault(){}});
- const last=calls.at(-1);assert.equal(last[0],"/api/provider-settings");assert.equal(last[1].secret,true);assert(!Object.hasOwn(last[1],"value"));assert.equal(last[2]["X-Nakhliebnik"],"1");
+ const last=calls.at(-1);assert.equal(last[0],"/api/provider-settings");assert.equal(last[1].secret,true);assert(!Object.hasOwn(last[1],"value"));assert.equal(last[2]["X-IP-Sentinel"],"1");
  run('edit("ip")');d.getElementById("field-ip_address").value="198.51.100.2";
  await d.getElementById("editor-form").listeners.submit({preventDefault(){}});
  assert.equal(calls.at(-1)[1].ip_address,"198.51.100.2");

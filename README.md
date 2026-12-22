@@ -143,7 +143,7 @@ docker compose exec -T postgres pg_dump -U postgres -d es-ip-sentinel -Fc > es-i
 
 ## API
 
-JSON REST під `/api`. GET: health, snapshot, history, events. Історія/події підтримують ip_id, blocklist_id, limit (до 500), before_id. POST: providers, blocklists, provider-settings, response-codes, ips, ips/bulk; для оновлення передати `id` в JSON. POST ips/{id}/check, blocklists/{id}/test, events/{id}/ack. Модифікаційні маршрути вимагають заголовок `X-Nakhliebnik: 1`; це захист від простих cross-site запитів, **не автентифікація**.
+JSON REST під `/api`. GET: health, snapshot, history, events. Історія/події підтримують ip_id, blocklist_id, limit (до 500), before_id. POST: providers, blocklists, provider-settings, response-codes, ips, ips/bulk; для оновлення передати `id` в JSON. POST ips/{id}/check, blocklists/{id}/test, events/{id}/ack. Модифікаційні маршрути вимагають заголовок `X-IP-Sentinel: 1`; це захист від простих cross-site запитів, **не автентифікація**.
 
 ## Перевірки
 

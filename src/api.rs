@@ -43,23 +43,27 @@ fn priority()->i32 {100}
 fn ip_target()->String {"ip".into()}
 fn true_value()->bool {true}
 
-pub fn configure(cfg:&mut web::ServiceConfig) {
-    cfg.route("/health",web::get().to(health))
-        .route("/snapshot",web::get().to(snapshot))
-        .route("/history",web::get().to(history))
-        .route("/events",web::get().to(events))
-        .service(web::scope("").guard(actix_web::guard::fn_guard(|ctx| {
-            ctx.head().headers.get("x-es-ip-sentinel").and_then(|v|v.to_str().ok())==Some("1")
-        }))
-        .route("/providers",web::post().to(save_provider))
-        .route("/blocklists",web::post().to(save_blocklist))
-        .route("/provider-settings",web::post().to(save_setting))
-        .route("/response-codes",web::post().to(save_code))
-        .route("/ips",web::post().to(save_ip))
-        .route("/ips/bulk",web::post().to(bulk_ips))
-        .route("/ips/{id}/check",web::post().to(check_ip_now))
-        .route("/blocklists/{id}/test",web::post().to(test_blocklist))
-        .route("/events/{id}/ack",web::post().to(ack_event)));
+pub fn configure(cfg: &mut web::ServiceConfig) {
+    let secured_post = || {
+        web::post().guard(
+            actix_web::guard::Header("X-ES-IP-Sentinel", "1")
+        )
+    };
+
+    cfg
+        .route("/health", web::get().to(health))
+        .route("/snapshot", web::get().to(snapshot))
+        .route("/history", web::get().to(history))
+        .route("/events", web::get().to(events))
+        .route("/providers", secured_post().to(save_provider))
+        .route("/blocklists", secured_post().to(save_blocklist))
+        .route("/provider-settings", secured_post().to(save_setting))
+        .route("/response-codes", secured_post().to(save_code))
+        .route("/ips", secured_post().to(save_ip))
+        .route("/ips/bulk", secured_post().to(bulk_ips))
+        .route("/ips/{id}/check", secured_post().to(check_ip_now))
+        .route("/blocklists/{id}/test", secured_post().to(test_blocklist))
+        .route("/events/{id}/ack", secured_post().to(ack_event));
 }
 async fn health(state:web::Data<AppState>)->ApiResult {
     sqlx::query("SELECT 1").execute(&state.pool).await?;

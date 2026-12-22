@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
     let worker_task = tokio::spawn(worker::run(state.clone()));
     let bind_address = env_or("BIND_ADDRESS", "127.0.0.1:8080");
     let static_dir = env_or("STATIC_DIR", "./static");
-    tracing::info!(bind = %bind_address, "Nakhliebnik started");
+    tracing::info!(bind = %bind_address, "IP Sentinel started");
     let result = HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(state.clone()))
