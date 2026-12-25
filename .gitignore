@@ -1,4 +1,6 @@
 /target/
+/logo_assets
+/tmp
 .env
 *.dump
 *.zip

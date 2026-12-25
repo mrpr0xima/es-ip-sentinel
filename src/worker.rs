@@ -67,7 +67,7 @@ pub async fn test_list(state: &AppState, id: i64) -> Result<serde_json::Value> {
     let (status,message) = match prepare(&state.pool,list).await {
         Ok(p) => match dns::positive_test(&state.resolver,&p.zone,&p.list.settings,p.list.timeout_ms).await {
             Ok(Some(true)) => ("healthy","Expected positive DNSBL response received."),
-            Ok(Some(false)) => ("failed","Expected positive response not received."),
+            Ok(Some(false)) => ("failed","Configured control query failed."),
             Ok(None) => ("not_configured","Configure test_positive_ip and test_expected_codes first."),
             Err(_) => ("config_error","Invalid test configuration."),
         },
@@ -110,12 +110,37 @@ async fn acquire_and_run(state: &AppState) -> Result<()> {
             let _=connection.close().await;
             return Err(anyhow::anyhow!("Scheduler lost leader connection"));
         }
-        if let Err(e)=tick(state,&mut health).await {
+        let (checks,ptr)=tokio::join!(tick(state,&mut health),ptr_tick(state));
+        if ptr.is_err() { tracing::warn!("PTR enrichment iteration failed"); }
+        if let Err(e)=checks {
             // Do not log database payloads, key placeholders or DNS question names.
             tracing::warn!(error_type=%std::any::type_name_of_val(&e),"Scheduler iteration failed");
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
+}
+
+// Bounded, persistent PTR work; new IPs are inserted immediately. Restart-safe:
+ // NULL ptr_checked_at means pending. Never overwrite a manually populated hostname.
+async fn ptr_tick(state:&AppState)->Result<()> {
+    let pending=sqlx::query_as::<_,(i64,String)>("SELECT id,host(ip_address) FROM monitored_ips
+        WHERE enabled AND archived_at IS NULL AND hostname='' AND ptr_checked_at IS NULL
+        ORDER BY id LIMIT 16").fetch_all(&state.pool).await?;
+    let resolver=&state.resolver;
+    let looked_up=stream::iter(pending.into_iter().map(|(id,ip)| async move {
+        let name=match ip.parse::<IpAddr>() {
+            Ok(ip)=>dns::lookup_ptr(resolver,ip).await,
+            Err(_)=>None,
+        };
+        (id,name)
+    })).buffer_unordered(8).collect::<Vec<_>>().await;
+    for (id,name) in looked_up {
+        sqlx::query("UPDATE monitored_ips SET hostname=COALESCE($2,hostname),
+            ptr_checked_at=now(),updated_at=now()
+            WHERE id=$1 AND enabled AND archived_at IS NULL AND hostname='' AND ptr_checked_at IS NULL")
+            .bind(id).bind(name).execute(&state.pool).await?;
+    }
+    Ok(())
 }
 
 async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>) -> Result<()> {
@@ -143,9 +168,9 @@ async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>) -> Result
         let fingerprint=format!("{}|{}|{}",prepared.zone,prepared.list.timeout_ms,prepared.list.settings);
         let healthy=if let Some(entry) = health.get(&list_id).filter(|e| e.fingerprint==fingerprint && e.tested_at.elapsed()<HEALTH_TTL) { entry.ok } else {
             let (ok,status,message)=match dns::positive_test(&state.resolver,&prepared.zone,&prepared.list.settings,prepared.list.timeout_ms).await {
-                Ok(Some(true)) => (true,"healthy","Expected positive response received."),
+                Ok(Some(true)) => (true,"healthy","Configured control queries passed."),
                 Ok(None) => (true,"not_configured","No positive test configured; negative answers are not independently verified."),
-                Ok(Some(false)) => (false,"failed","Positive control query failed; reputation checks paused."),
+                Ok(Some(false)) => (false,"failed","Control query failed; reputation checks paused."),
                 Err(_) => (false,"config_error","Invalid positive test configuration."),
             };
             record_health(&state.pool,list_id,status,message).await?;
@@ -154,7 +179,7 @@ async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>) -> Result
         };
         if !healthy {
             for t in targets {
-                persist(&state.pool,&t,&prepared.list,Outcome::error("provider_error","Provider positive control is failing; reputation was not updated."),0,1).await?;
+                persist(&state.pool,&t,&prepared.list,Outcome::error("provider_error","Provider control check is failing; reputation was not updated."),0,1).await?;
             }
             continue;
         }

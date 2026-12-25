@@ -146,6 +146,29 @@ pub async fn lookup(resolver_addr: &str, name: &str, timeout_ms: i32) -> DnsRepl
     tokio::time::timeout(timeout + Duration::from_millis(500), future).await.unwrap_or(DnsReply::Failure)
 }
 
+/// PTR lookup through the dedicated recursive Unbound, never through a public resolver.
+pub async fn lookup_ptr(resolver_addr: &str, ip: IpAddr) -> Option<String> {
+    let timeout=Duration::from_millis(2500);
+    let future=async {
+        let addr=tokio::net::lookup_host(resolver_addr).await.ok()?.next()?;
+        let config=ResolverConfig::from_parts(None,vec![],
+            NameServerConfigGroup::from_ips_clear(&[addr.ip()],addr.port(),true));
+        let mut opts=ResolverOpts::default();
+        opts.timeout=timeout;
+        opts.attempts=1;
+        opts.cache_size=0;
+        opts.use_hosts_file=false;
+        opts.try_tcp_on_error=true;
+        let resolver=TokioAsyncResolver::tokio(config,opts);
+        let answer=resolver.reverse_lookup(ip).await.ok()?;
+        // Deterministic selection if the provider publishes multiple PTR names.
+        answer.iter().map(|p| p.to_string().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|name| name.len()<=253 && name.split('.').all(valid_label))
+            .min()
+    };
+    tokio::time::timeout(timeout+Duration::from_millis(500),future).await.ok().flatten()
+}
+
 pub fn interpret(reply: DnsReply, rules: &[Rule]) -> Outcome {
     let (kind, codes): (&str, Vec<String>) = match reply {
         DnsReply::Records(records) => ("a", records.into_iter().collect::<BTreeSet<_>>().into_iter().collect()),

@@ -43,27 +43,29 @@ fn priority()->i32 {100}
 fn ip_target()->String {"ip".into()}
 fn true_value()->bool {true}
 
-pub fn configure(cfg: &mut web::ServiceConfig) {
-    let secured_post = || {
-        web::post().guard(
-            actix_web::guard::Header("X-ES-IP-Sentinel", "1")
-        )
-    };
-
-    cfg
-        .route("/health", web::get().to(health))
-        .route("/snapshot", web::get().to(snapshot))
-        .route("/history", web::get().to(history))
-        .route("/events", web::get().to(events))
-        .route("/providers", secured_post().to(save_provider))
-        .route("/blocklists", secured_post().to(save_blocklist))
-        .route("/provider-settings", secured_post().to(save_setting))
-        .route("/response-codes", secured_post().to(save_code))
-        .route("/ips", secured_post().to(save_ip))
-        .route("/ips/bulk", secured_post().to(bulk_ips))
-        .route("/ips/{id}/check", secured_post().to(check_ip_now))
-        .route("/blocklists/{id}/test", secured_post().to(test_blocklist))
-        .route("/events/{id}/ack", secured_post().to(ack_event));
+pub fn configure(cfg:&mut web::ServiceConfig) {
+    cfg.route("/health",web::get().to(health))
+        .route("/snapshot",web::get().to(snapshot))
+        .route("/history",web::get().to(history))
+        .route("/events",web::get().to(events))
+        .service(web::scope("").guard(actix_web::guard::fn_guard(|ctx| {
+            ctx.head().headers.get("X-ES-IP-Sentinel").and_then(|v|v.to_str().ok())==Some("1")
+        }))
+        .route("/providers",web::post().to(save_provider))
+        .route("/blocklists",web::post().to(save_blocklist))
+        .route("/provider-settings",web::post().to(save_setting))
+        .route("/response-codes",web::post().to(save_code))
+        .route("/ips",web::post().to(save_ip))
+        .route("/ips/bulk",web::post().to(bulk_ips))
+        .route("/ips/{id}/check",web::post().to(check_ip_now))
+        .route("/ips/{id}/ptr",web::post().to(queue_ptr))
+        .route("/providers/{id}/enabled",web::post().to(set_provider_enabled))
+        .route("/blocklists/{id}/enabled",web::post().to(set_blocklist_enabled))
+        .route("/providers/{id}/check",web::post().to(check_provider_now))
+        .route("/blocklists/{id}/check",web::post().to(check_blocklist_now))
+        .route("/events/ack-all",web::post().to(ack_all_events))
+        .route("/blocklists/{id}/test",web::post().to(test_blocklist))
+        .route("/events/{id}/ack",web::post().to(ack_event)));
 }
 async fn health(state:web::Data<AppState>)->ApiResult {
     sqlx::query("SELECT 1").execute(&state.pool).await?;
@@ -83,14 +85,21 @@ async fn snapshot(state:web::Data<AppState>)->ApiResult {
         'value',CASE WHEN secret THEN NULL ELSE value END,'updated_at',updated_at) ORDER BY provider_id,key),'[]'::jsonb) FROM provider_settings").await?;
     let codes=list_json(p,"SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.blocklist_id,c.response_type,c.code),'[]'::jsonb) FROM response_codes c").await?;
     let ips=list_json(p,"SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.archived_at NULLS FIRST,x.ip_address),'[]'::jsonb) FROM
-        (SELECT id,host(ip_address) AS ip_address,hostname,description,enabled,created_at,updated_at,archived_at FROM monitored_ips) x").await?;
+        (SELECT id,host(ip_address) AS ip_address,hostname,description,enabled,created_at,updated_at,archived_at,ptr_checked_at FROM monitored_ips) x").await?;
     let states=list_json(p,"SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.ip_id,x.blocklist_id),'[]'::jsonb) FROM
-        (SELECT s.*,r.error_message,COALESCE((SELECT jsonb_agg(jsonb_build_object('code',c.code,'name',c.name,'severity',c.severity,'result_type',c.result_type) ORDER BY c.code)
-        FROM check_result_codes c WHERE c.check_result_id=r.id),'[]'::jsonb) AS codes
+        (SELECT s.*,r.error_message,
+        (i.enabled AND i.archived_at IS NULL AND p.enabled AND b.enabled
+        AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4) OR (b.target_type='ipv6' AND family(i.ip_address)=6))) AS monitoring_active,
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('code',c.code,'name',c.name,'description',c.description,'severity',c.severity,'result_type',c.result_type) ORDER BY c.code)
+        FROM check_result_codes c WHERE c.check_result_id=r.id),'[]'::jsonb) AS codes,
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('code',c.code,'name',c.name,'description',c.description,'severity',c.severity,'result_type',c.result_type) ORDER BY c.code)
+        FROM check_result_codes c WHERE c.check_result_id=confirmed.id),'[]'::jsonb) AS listing_codes
         FROM ip_blocklist_state s JOIN blocklists b ON b.id=s.blocklist_id JOIN providers p ON p.id=b.provider_id
         LEFT JOIN check_results r ON r.id=s.last_result_id JOIN monitored_ips i ON i.id=s.ip_id
-        WHERE i.enabled AND i.archived_at IS NULL AND p.enabled AND b.enabled
-        AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4) OR (b.target_type='ipv6' AND family(i.ip_address)=6))) x").await?;
+        LEFT JOIN LATERAL (SELECT cr.id FROM check_results cr
+            WHERE s.current_status='listed' AND cr.ip_id=s.ip_id AND cr.blocklist_id=s.blocklist_id
+            AND cr.result_type='listed' AND cr.checked_at<=s.last_success_at
+            ORDER BY cr.checked_at DESC,cr.id DESC LIMIT 1) confirmed ON true) x").await?;
     let stats=list_json(p,"SELECT jsonb_build_object(
         'checks_today',(SELECT count(*) FROM check_results WHERE checked_at>=now()-interval '24 hours'),
         'unread_events',(SELECT count(*) FROM status_events WHERE acknowledged_at IS NULL),
@@ -104,15 +113,16 @@ async fn snapshot(state:web::Data<AppState>)->ApiResult {
 }
 
 #[derive(Deserialize)]
-struct Filters { ip_id:Option<i64>,blocklist_id:Option<i64>,limit:Option<i64>,before_id:Option<i64> }
+struct Filters { ip_id:Option<i64>,ip_query:Option<String>,blocklist_id:Option<i64>,limit:Option<i64>,before_id:Option<i64> }
 async fn history(state:web::Data<AppState>,q:web::Query<Filters>)->ApiResult {
     let rows=sqlx::query_scalar::<_,Value>("SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.id DESC),'[]'::jsonb) FROM
       (SELECT r.*,host(i.ip_address) AS ip_address,b.name AS blocklist_name,p.name AS provider_name,
       COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.code) FROM check_result_codes c WHERE c.check_result_id=r.id),'[]'::jsonb) AS codes
       FROM check_results r JOIN monitored_ips i ON i.id=r.ip_id JOIN blocklists b ON b.id=r.blocklist_id JOIN providers p ON p.id=b.provider_id
       WHERE ($1::bigint IS NULL OR r.ip_id=$1) AND ($2::bigint IS NULL OR r.blocklist_id=$2) AND ($3::bigint IS NULL OR r.id<$3)
+      AND ($5::text IS NULL OR position(lower($5) in lower(host(i.ip_address)))>0)
       ORDER BY r.id DESC LIMIT $4) x")
-      .bind(q.ip_id).bind(q.blocklist_id).bind(q.before_id).bind(q.limit.unwrap_or(100).clamp(1,500)).fetch_one(&state.pool).await?;
+      .bind(q.ip_id).bind(q.blocklist_id).bind(q.before_id).bind(q.limit.unwrap_or(100).clamp(1,500)).bind(q.ip_query.as_deref()).fetch_one(&state.pool).await?;
     data_of(rows)
 }
 async fn events(state:web::Data<AppState>,q:web::Query<Filters>)->ApiResult {
@@ -120,8 +130,9 @@ async fn events(state:web::Data<AppState>,q:web::Query<Filters>)->ApiResult {
       (SELECT e.*,host(i.ip_address) AS ip_address,b.name AS blocklist_name,p.name AS provider_name FROM status_events e
       JOIN monitored_ips i ON i.id=e.ip_id JOIN blocklists b ON b.id=e.blocklist_id JOIN providers p ON p.id=b.provider_id
       WHERE ($1::bigint IS NULL OR e.ip_id=$1) AND ($2::bigint IS NULL OR e.blocklist_id=$2) AND ($3::bigint IS NULL OR e.id<$3)
+      AND ($5::text IS NULL OR position(lower($5) in lower(host(i.ip_address)))>0)
       ORDER BY e.id DESC LIMIT $4) x")
-      .bind(q.ip_id).bind(q.blocklist_id).bind(q.before_id).bind(q.limit.unwrap_or(100).clamp(1,500)).fetch_one(&state.pool).await?;
+      .bind(q.ip_id).bind(q.blocklist_id).bind(q.before_id).bind(q.limit.unwrap_or(100).clamp(1,500)).bind(q.ip_query.as_deref()).fetch_one(&state.pool).await?;
     data_of(rows)
 }
 
@@ -138,10 +149,10 @@ async fn save_provider(state:web::Data<AppState>,v:web::Json<ProviderInput>)->Ap
     text(&v.name,"name",160,true)?;text(&v.slug,"slug",80,true)?;text(&v.description,"description",4000,false)?;
     for u in [&v.website_url,&v.documentation_url,&v.terms_url] {text(u,"URL",2048,false)?;if !u.is_empty()&&!u.starts_with("https://")&&!u.starts_with("http://"){return Err(ApiError::bad("URLs must start with https:// or http://"));}}
     let id=if let Some(id)=v.id {
-        sqlx::query_scalar("UPDATE providers SET name=$1,slug=$2,description=$3,website_url=$4,documentation_url=$5,terms_url=$6,enabled=$7,updated_at=now() WHERE id=$8 RETURNING id")
+        sqlx::query_scalar("UPDATE providers SET name=$1,slug=$2,description=$3,website_url=$4,documentation_url=$5,terms_url=$6,enabled=COALESCE($7,enabled),updated_at=now() WHERE id=$8 RETURNING id")
           .bind(&v.name).bind(&v.slug).bind(&v.description).bind(&v.website_url).bind(&v.documentation_url).bind(&v.terms_url).bind(v.enabled).bind(id).fetch_one(&state.pool).await?
     } else {
-        sqlx::query_scalar("INSERT INTO providers(name,slug,description,website_url,documentation_url,terms_url,enabled) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id")
+        sqlx::query_scalar("INSERT INTO providers(name,slug,description,website_url,documentation_url,terms_url,enabled) VALUES($1,$2,$3,$4,$5,$6,COALESCE($7,false)) RETURNING id")
           .bind(&v.name).bind(&v.slug).bind(&v.description).bind(&v.website_url).bind(&v.documentation_url).bind(&v.terms_url).bind(v.enabled).fetch_one(&state.pool).await?
     };
     result_id(id)
@@ -151,7 +162,8 @@ struct BlocklistInput {
     id:Option<i64>,provider_id:i64,name:String,endpoint:String,
     #[serde(default="ip_target")] target_type:String,
     #[serde(default)] description:String,
-    #[serde(default)] enabled:bool,
+    #[serde(default)] delisting_url:Option<String>,
+    #[serde(default)] enabled:Option<bool>,
     #[serde(default="hour")] interval_seconds:i32,
     #[serde(default="timeout")] timeout_ms:i32,
     #[serde(default="retries")] max_retries:i32,
@@ -162,6 +174,20 @@ async fn save_blocklist(state:web::Data<AppState>,v:web::Json<BlocklistInput>)->
     text(&v.name,"name",160,true)?;text(&v.description,"description",4000,false)?;
     text(&v.endpoint,"endpoint",253,true)?;
     dns::validate_endpoint(&v.endpoint).map_err(|_|ApiError::bad("Invalid DNSBL zone or placeholder"))?;
+    if let Some(url)=&v.delisting_url {
+        text(url,"delisting URL",2048,false)?;
+        let sample=url.replace("{ip}","192.0.2.1");
+        if !url.is_empty() && (!sample.starts_with("https://") && !sample.starts_with("http://")
+            || sample.contains('{') || sample.contains('}') || sample.chars().any(char::is_whitespace)) {
+            return Err(ApiError::bad("Delisting URL must be http(s) and may contain {ip}"));
+        }
+    }
+    if let Some(ip)=v.settings.get("test_negative_ip") {
+        if ip.as_str().and_then(|i|i.parse::<IpAddr>().ok()).is_none()
+            || v.settings.get("test_positive_ip").is_none() {
+            return Err(ApiError::bad("Negative control requires a valid IP and a positive control"));
+        }
+    }
     if !v.settings.is_object(){return Err(ApiError::bad("Settings must be a JSON object"));}
     if let Some(ip)=v.settings.get("test_positive_ip") {
         if ip.as_str().and_then(|i|i.parse::<IpAddr>().ok()).is_none() {return Err(ApiError::bad("Invalid positive test IP"));}
@@ -170,13 +196,13 @@ async fn save_blocklist(state:web::Data<AppState>,v:web::Json<BlocklistInput>)->
     }
     let id=if let Some(id)=v.id {
         // Keep the historical list identity attached to the original provider.
-        sqlx::query_scalar("UPDATE blocklists SET name=$1,endpoint=$2,target_type=$3,description=$4,enabled=$5,interval_seconds=$6,timeout_ms=$7,max_retries=$8,priority=$9,settings=$10,updated_at=now() WHERE id=$11 AND provider_id=$12 RETURNING id")
+        sqlx::query_scalar("UPDATE blocklists SET name=$1,endpoint=$2,target_type=$3,description=$4,enabled=COALESCE($5,enabled),interval_seconds=$6,timeout_ms=$7,max_retries=$8,priority=$9,settings=$10,delisting_url=COALESCE($11,delisting_url),updated_at=now() WHERE id=$12 AND provider_id=$13 RETURNING id")
           .bind(&v.name).bind(&v.endpoint).bind(&v.target_type).bind(&v.description).bind(v.enabled).bind(v.interval_seconds)
-          .bind(v.timeout_ms).bind(v.max_retries).bind(v.priority).bind(&v.settings).bind(id).bind(v.provider_id).fetch_one(&state.pool).await?
+          .bind(v.timeout_ms).bind(v.max_retries).bind(v.priority).bind(&v.settings).bind(v.delisting_url.as_deref()).bind(id).bind(v.provider_id).fetch_one(&state.pool).await?
     } else {
-        sqlx::query_scalar("INSERT INTO blocklists(name,endpoint,target_type,description,enabled,interval_seconds,timeout_ms,max_retries,priority,settings,provider_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id")
+        sqlx::query_scalar("INSERT INTO blocklists(name,endpoint,target_type,description,enabled,interval_seconds,timeout_ms,max_retries,priority,settings,delisting_url,provider_id) VALUES($1,$2,$3,$4,COALESCE($5,false),$6,$7,$8,$9,$10,COALESCE($11,''),$12) RETURNING id")
           .bind(&v.name).bind(&v.endpoint).bind(&v.target_type).bind(&v.description).bind(v.enabled).bind(v.interval_seconds)
-          .bind(v.timeout_ms).bind(v.max_retries).bind(v.priority).bind(&v.settings).bind(v.provider_id).fetch_one(&state.pool).await?
+          .bind(v.timeout_ms).bind(v.max_retries).bind(v.priority).bind(&v.settings).bind(v.delisting_url.as_deref()).bind(v.provider_id).fetch_one(&state.pool).await?
     };
     // Shorter intervals take effect promptly without forcing every IP to query at once.
     sqlx::query("UPDATE ip_blocklist_state SET next_check_at=LEAST(next_check_at,now()+(random()*$2::int)*interval '1 second') WHERE blocklist_id=$1")
@@ -239,7 +265,7 @@ async fn save_ip(state:web::Data<AppState>,v:web::Json<IpInput>)->ApiResult {
     let ip=v.ip_address.trim().parse::<IpAddr>().map_err(|_|ApiError::bad("Enter a single IPv4 or IPv6 address, not a CIDR range"))?.to_string();
     text(&v.hostname,"hostname",255,false)?;text(&v.description,"description",4000,false)?;
     let id=if let Some(id)=v.id{
-        sqlx::query_scalar("UPDATE monitored_ips SET hostname=$1,description=$2,enabled=$3,archived_at=CASE WHEN $4 THEN COALESCE(archived_at,now()) ELSE NULL END,updated_at=now() WHERE id=$5 AND ip_address=$6::text::inet RETURNING id")
+        sqlx::query_scalar("UPDATE monitored_ips SET hostname=$1,ptr_checked_at=CASE WHEN hostname<>'' AND $1='' THEN NULL ELSE ptr_checked_at END,description=$2,enabled=$3,archived_at=CASE WHEN $4 THEN COALESCE(archived_at,now()) ELSE NULL END,updated_at=now() WHERE id=$5 AND ip_address=$6::text::inet RETURNING id")
           .bind(&v.hostname).bind(&v.description).bind(v.enabled&&!v.archived).bind(v.archived).bind(id).bind(&ip).fetch_one(&state.pool).await?
     } else{
         sqlx::query_scalar("INSERT INTO monitored_ips(ip_address,hostname,description,enabled,archived_at) VALUES($1::text::inet,$2,$3,$4,CASE WHEN $5 THEN now() ELSE NULL END) RETURNING id")
@@ -247,14 +273,56 @@ async fn save_ip(state:web::Data<AppState>,v:web::Json<IpInput>)->ApiResult {
     };
     result_id(id)
 }
-async fn check_ip_now(state:web::Data<AppState>,id:web::Path<i64>)->ApiResult {
-    let id=id.into_inner();
-    worker::seed_states(&state.pool).await.map_err(|_|ApiError::internal())?;
-    let count=sqlx::query("UPDATE ip_blocklist_state s SET next_check_at=now() FROM monitored_ips i,blocklists b,providers p
-        WHERE s.ip_id=$1 AND i.id=s.ip_id AND b.id=s.blocklist_id AND p.id=b.provider_id AND i.enabled AND i.archived_at IS NULL
-        AND b.enabled AND p.enabled AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4) OR (b.target_type='ipv6' AND family(i.ip_address)=6))")
-        .bind(id).execute(&state.pool).await?.rows_affected();
+#[derive(Deserialize)]
+struct EnabledInput { enabled:bool }
+
+async fn set_provider_enabled(state:web::Data<AppState>,id:web::Path<i64>,v:web::Json<EnabledInput>)->ApiResult {
+    let changed=sqlx::query("UPDATE providers SET enabled=$1,updated_at=now() WHERE id=$2")
+        .bind(v.enabled).bind(id.into_inner()).execute(&state.pool).await?.rows_affected();
+    if changed==0 { return Err(ApiError::not_found()); }
+    data_of(json!({"ok":true}))
+}
+async fn set_blocklist_enabled(state:web::Data<AppState>,id:web::Path<i64>,v:web::Json<EnabledInput>)->ApiResult {
+    let changed=sqlx::query("UPDATE blocklists SET enabled=$1,updated_at=now() WHERE id=$2")
+        .bind(v.enabled).bind(id.into_inner()).execute(&state.pool).await?.rows_affected();
+    if changed==0 { return Err(ApiError::not_found()); }
+    data_of(json!({"ok":true}))
+}
+
+// Only the selected scope is made due. Do not disable or reschedule unrelated lists.
+async fn queue_checks(state:&AppState,ip:Option<i64>,provider:Option<i64>,list:Option<i64>)->ApiResult {
+    let count=sqlx::query("INSERT INTO ip_blocklist_state(ip_id,blocklist_id,next_check_at)
+        SELECT i.id,b.id,now()
+        FROM monitored_ips i CROSS JOIN blocklists b JOIN providers p ON p.id=b.provider_id
+        WHERE i.enabled AND i.archived_at IS NULL AND p.enabled AND b.enabled
+        AND ($1::bigint IS NULL OR i.id=$1) AND ($2::bigint IS NULL OR p.id=$2)
+        AND ($3::bigint IS NULL OR b.id=$3)
+        AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4)
+          OR (b.target_type='ipv6' AND family(i.ip_address)=6))
+        ON CONFLICT (ip_id,blocklist_id) DO UPDATE SET next_check_at=now()")
+        .bind(ip).bind(provider).bind(list).execute(&state.pool).await?.rows_affected();
     data_of(json!({"queued":count}))
+}
+#[derive(Deserialize)]
+struct CheckIpFilter { blocklist_id:Option<i64> }
+async fn check_ip_now(state:web::Data<AppState>,id:web::Path<i64>,q:web::Query<CheckIpFilter>)->ApiResult {
+    queue_checks(state.get_ref(),Some(id.into_inner()),None,q.blocklist_id).await
+}
+async fn check_provider_now(state:web::Data<AppState>,id:web::Path<i64>)->ApiResult {
+    queue_checks(state.get_ref(),None,Some(id.into_inner()),None).await
+}
+async fn check_blocklist_now(state:web::Data<AppState>,id:web::Path<i64>)->ApiResult {
+    queue_checks(state.get_ref(),None,None,Some(id.into_inner())).await
+}
+async fn queue_ptr(state:web::Data<AppState>,id:web::Path<i64>)->ApiResult {
+    let count=sqlx::query("UPDATE monitored_ips SET ptr_checked_at=NULL WHERE id=$1 AND hostname='' AND enabled AND archived_at IS NULL")
+        .bind(id.into_inner()).execute(&state.pool).await?.rows_affected();
+    data_of(json!({"queued":count}))
+}
+async fn ack_all_events(state:web::Data<AppState>)->ApiResult {
+    let count=sqlx::query("UPDATE status_events SET acknowledged_at=now() WHERE acknowledged_at IS NULL")
+        .execute(&state.pool).await?.rows_affected();
+    data_of(json!({"acknowledged":count}))
 }
 async fn test_blocklist(state:web::Data<AppState>,id:web::Path<i64>)->ApiResult {
     let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM blocklists WHERE id=$1)").bind(*id).fetch_one(&state.pool).await?;
@@ -286,5 +354,5 @@ async fn bulk_ips(state:web::Data<AppState>,v:web::Json<BulkInput>)->ApiResult {
             .bind(ip).execute(&mut *tx).await?.rows_affected();
     }
     tx.commit().await?;
-    data_of(json!({"inserted":inserted,"skipped":tokens.len() as u64-inserted}))
+    data_of(json!({"inserted":inserted,"skipped":tokens.len() as u64-inserted,"ptr_queued":inserted}))
 }
