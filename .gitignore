@@ -1,7 +1,8 @@
-/idea
+/.idea
 /target/
 /logo_assets
 /tmp
+/update
 .env
 *.dump
 *.zip

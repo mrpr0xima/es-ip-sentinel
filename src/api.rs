@@ -51,6 +51,8 @@ pub fn configure(cfg:&mut web::ServiceConfig) {
         .service(web::scope("").guard(actix_web::guard::fn_guard(|ctx| {
             ctx.head().headers.get("X-ES-IP-Sentinel").and_then(|v|v.to_str().ok())==Some("1")
         }))
+        .route("/notifications",web::get().to(crate::notifications::get_settings))
+        .route("/notifications",web::post().to(crate::notifications::save_settings))
         .route("/providers",web::post().to(save_provider))
         .route("/blocklists",web::post().to(save_blocklist))
         .route("/provider-settings",web::post().to(save_setting))

@@ -10,12 +10,12 @@
 </head>
 <body>
 <div class="shell">
-  <aside class="sidebar" aria-label="Бічне меню">
-    <div class="brand">
-      <span class="brand-mark" data-icon="shield-check" aria-hidden="true"></span>
-      <div class="brand-word"><strong>IP-Sentinel</strong><small>DNSBL monitoring</small></div>
-    </div>
-    <button id="toggle-sidebar" class="nav sidebar-toggle" type="button" title="Розгорнути меню" aria-label="Розгорнути меню" aria-expanded="false"><span data-icon="panel-left"></span><span class="nav-label">Згорнути меню</span></button>
+  <header class="global-header">
+    <button id="toggle-sidebar" class="header-icon hamburger" type="button" title="Розгорнути меню" aria-label="Розгорнути меню" aria-expanded="false" aria-controls="sidebar"><span></span><span></span><span></span></button>
+    <button id="theme-toggle" type="button" class="header-icon" title="Змінити тему" aria-label="Змінити тему"><span id="theme-icon"></span></button>
+    <button type="button" class="brand" id="brand-home" title="Дашборд" aria-label="Дашборд"><span class="brand-mark" data-icon="shield-check" aria-hidden="true"></span><strong>IP-Sentinel</strong></button>
+  </header>
+  <aside class="sidebar" id="sidebar" aria-label="Бічне меню">
     <nav aria-label="Головне меню">
       <button class="nav active" data-page="dashboard" type="button" title="Огляд"><span data-icon="layout-dashboard"></span><span class="nav-label">Огляд</span></button>
       <button class="nav" data-page="ips" type="button" title="IP-адреси"><span data-icon="network"></span><span class="nav-label">IP-адреси</span></button>
@@ -23,8 +23,8 @@
       <button class="nav" data-page="history" type="button" title="Історія та події"><span data-icon="history"></span><span class="nav-label">Історія та події</span><span id="event-count" class="unread-count" hidden></span></button>
     </nav>
     <div class="sidebar-footer">
-      <button id="theme-toggle" type="button" class="nav" title="Змінити тему" aria-label="Змінити тему"><span id="theme-icon"></span><span class="nav-label" id="theme-label">Світла тема</span></button>
-      <div id="connection" class="connection pending" role="status" title="Підключення до API" aria-label="Підключення до API"><span data-icon="activity"></span><span class="connection-dot"></span><span class="nav-label">Стан API</span></div>
+      <button type="button" class="nav utility-nav" data-page="settings" title="Налаштування" aria-label="Налаштування"><span data-icon="gear"></span></button>
+      <div id="connection" class="connection pending" role="status" tabindex="0" title="Підключення до API" aria-label="Підключення до API"><span data-icon="activity"></span></div>
     </div>
   </aside>
   <main>

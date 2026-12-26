@@ -3,6 +3,9 @@ const $=id=>document.getElementById(id), root=$("content"),dialog=$("editor"),fo
 const NS="http://www.w3.org/2000/svg";
 // Local, dependency-free line icons. Lucide-style icon names; no CDN, no font.
 const iconPaths={
+ "gear":["M10 2h4l.5 3.1 2.2 1.3 2.9-1.1 2 3.4-2.4 2v2.6l2.4 2-2 3.4-2.9-1.1-2.2 1.3L14 22h-4l-.5-3.1-2.2-1.3-2.9 1.1-2-3.4 2.4-2v-2.6l-2.4-2 2-3.4 2.9 1.1 2.2-1.3L10 2Z","M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"],
+ "trash-2":["M3 6h18","M8 6V3h8v3","M5 6l1 15h12l1-15","M10 10v7","M14 10v7"],
+ "clock":["M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z","M12 7v5l3 2"],
  "shield-check":["M12 22s8-3 8-10V5l-8-3-8 3v7c0 7 8 10 8 10Z","m9 12 2 2 4-4"],
  "panel-left":["M3 4h18v16H3z","M9 4v16","m14 9-3 3 3 3"],
  "layout-dashboard":["M3 3h7v7H3z","M14 3h7v12h-7z","M3 14h7v7H3z","M14 19h7v2h-7z"],
@@ -35,8 +38,8 @@ const iconPaths={
 };
 function icon(name){const s=document.createElementNS(NS,"svg");for(const [k,v] of Object.entries({viewBox:"0 0 24 24",fill:"none",stroke:"currentColor","stroke-width":"1.7","stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true"}))s.setAttribute(k,v);for(const d of iconPaths[name]||iconPaths["activity"]){const p=document.createElementNS(NS,"path");p.setAttribute("d",d);s.append(p)}return s}
 document.querySelectorAll("[data-icon]").forEach(n=>n.append(icon(n.dataset.icon)));
-const pages={dashboard:["Огляд","Репутація IP та працездатність джерел"],ips:["IP-адреси","Моніторинг адрес і деталі DNSBL"],providers:["Провайдери","DNSBL-списки, контрольні тести та правила"],history:["Історія","Результати перевірок і події"],events:["Історія","Результати перевірок і події"]};
-const S={page:"dashboard",snapshot:null,tab:"providers",search:"",status:"all",ipFilter:"",ipExact:"",listFilter:"",before:"",history:[],events:[],requestId:0,loadId:0,editor:null,expandedIps:new Set(),collapsedProviders:new Set(),loadingRows:false};
+const pages={dashboard:["Огляд","Репутація IP та працездатність джерел"],ips:["IP-адреси","Моніторинг адрес і деталі DNSBL"],providers:["Провайдери","DNSBL-списки, контрольні тести та правила"],history:["Історія","Результати перевірок і події"],events:["Історія","Результати перевірок і події"],settings:["Налаштування",""]};
+const S={page:"dashboard",snapshot:null,tab:"providers",search:"",status:"all",ipFilter:"",ipExact:"",listFilter:"",before:"",history:[],events:[],requestId:0,loadId:0,editor:null,expandedIps:new Set(),collapsedProviders:new Set(),loadingRows:false,notificationDraft:null,notificationConfig:null,notificationLoading:false,notificationSaving:false,notificationDirty:false,notificationError:null};
 const statusText={listed:"У списку",not_listed:"Чистий",unknown:"Невідомо",provider_error:"Помилка провайдера",transport_error:"Помилка DNS",config_error:"Помилка конфігурації",healthy:"Працює",failed:"Тест не пройдено",not_configured:"Тест не задано",status_change:"Зміна статусу",check_error:"Помилка перевірки",check_recovered:"Відновлено",critical:"Критичний",warning:"Попередження",info:"Інформаційний"};
 const tones={listed:"bad",not_listed:"good",provider_error:"warn",transport_error:"warn",config_error:"warn",healthy:"good",failed:"bad",critical:"bad",warning:"warn",info:"info",check_error:"warn",check_recovered:"good",status_change:"info"};
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined&&text!==null)n.textContent=String(text);return n}
@@ -49,26 +52,27 @@ function actions(...nodes){return append(el("div","action-row"),...nodes)}
 function panel(title,body,buttons=[]){return append(el("section","panel"),append(el("div","panel-header"),el("h2","",title),actions(...buttons)),body)}
 function table(headers,rows,empty="Немає даних"){if(!rows.length)return el("div","empty",empty);const t=el("table"),head=el("thead"),hr=el("tr"),body=el("tbody");headers.forEach(h=>hr.append(el("th","",h)));head.append(hr);for(const row of rows){if(row instanceof Node){body.append(row);continue}const tr=el("tr");row.forEach(c=>tr.append(append(el("td"),c)));body.append(tr)}return append(el("div","table-wrap"),append(t,head,body))}
 function message(text,error=false){const n=$("notice");n.className=`notice${error?" error":""}`;n.textContent=text;n.hidden=false;clearTimeout(message.timer);message.timer=setTimeout(()=>n.hidden=true,6500)}
-async function api(path,method="GET",body){const opts={method,headers:{Accept:"application/json"}};if(method!=="GET"){opts.headers["X-ES-IP-Sentinel"]="1";if(body!==undefined){opts.headers["Content-Type"]="application/json";opts.body=JSON.stringify(body)}}const r=await fetch("/api"+path,opts),data=await r.json().catch(()=>({error:"Некоректна відповідь сервера"}));if(!r.ok)throw new Error(data.error||`HTTP ${r.status}`);return data}
+async function api(path,method="GET",body){const opts={method,headers:{Accept:"application/json"}};if(path==="/notifications"||method!=="GET"){opts.headers["X-Nakhliebnik"]="1";opts.headers["X-ES-IP-Sentinel"]="1";if(body!==undefined){opts.headers["Content-Type"]="application/json";opts.body=JSON.stringify(body)}}const r=await fetch("/api"+path,opts),data=await r.json().catch(()=>({error:"Некоректна відповідь сервера"}));if(!r.ok)throw new Error(data.error||`HTTP ${r.status}`);return data}
 function connection(ok){const a=$("connection"),label=ok?"API та PostgreSQL доступні":"API недоступний";a.className=`connection ${ok?"ok":"fail"}`;a.title=label;a.setAttribute("aria-label",label)}
 function readPrefs(key,fallback){try{return localStorage.getItem(key)??fallback}catch{return fallback}}
 function writePrefs(key,value){try{localStorage.setItem(key,value)}catch{}}
-function setTheme(theme){document.documentElement.dataset.theme=theme;$("theme-icon").replaceChildren(icon(theme==="dark"?"sun":"moon"));$("theme-label").textContent=theme==="dark"?"Світла тема":"Темна тема";$("theme-toggle").title=$("theme-label").textContent;$("theme-toggle").setAttribute("aria-label",$("theme-label").textContent);writePrefs("ip-sentinel-theme",theme)}
+function setTheme(theme){document.documentElement.dataset.theme=theme;const label=theme==="dark"?"Увімкнути світлу тему":"Увімкнути темну тему";$("theme-icon").replaceChildren(icon(theme==="dark"?"moon":"sun"));$("theme-toggle").title=label;$("theme-toggle").setAttribute("aria-label",label);writePrefs("ip-sentinel-theme",theme)}
 setTheme(readPrefs("ip-sentinel-theme","dark")==="light"?"light":"dark");
 $("theme-toggle").addEventListener("click",()=>setTheme(document.documentElement.dataset.theme==="dark"?"light":"dark"));
-function setSidebar(expanded){document.querySelector(".shell").classList.toggle("expanded",expanded);$("toggle-sidebar").setAttribute("aria-expanded",String(expanded));$("toggle-sidebar").title=expanded?"Згорнути меню":"Розгорнути меню";$("toggle-sidebar").setAttribute("aria-label",$("toggle-sidebar").title);writePrefs("ip-sentinel-sidebar",expanded?"expanded":"compact")}
+function setSidebar(expanded){document.querySelector(".shell").classList.toggle("expanded",expanded);$("toggle-sidebar").classList.toggle("open",expanded);$("toggle-sidebar").setAttribute("aria-expanded",String(expanded));$("toggle-sidebar").title=expanded?"Згорнути меню":"Розгорнути меню";$("toggle-sidebar").setAttribute("aria-label",$("toggle-sidebar").title);writePrefs("ip-sentinel-sidebar",expanded?"expanded":"compact")}
 setSidebar(readPrefs("ip-sentinel-sidebar","compact")==="expanded");
 $("toggle-sidebar").addEventListener("click",()=>setSidebar(!document.querySelector(".shell").classList.contains("expanded")));
 function saveRoute(push=false){const q=new URLSearchParams();if(S.page==="providers"&&S.tab!=="providers")q.set("tab",S.tab);if(["history","events"].includes(S.page)){if(S.ipFilter)q.set("ip",S.ipFilter);if(S.ipExact)q.set("ipId",S.ipExact);if(S.listFilter)q.set("list",S.listFilter);if(S.before)q.set("before",S.before)}const hash="#"+S.page+(q.size?"?"+q:"");if(location.hash!==hash){if(push)history.pushState(null,"",hash);else history.replaceState(null,"",hash)}}
-function readRoute(){const [page,query=""]=location.hash.slice(1).split("?"),q=new URLSearchParams(query);S.page=Object.hasOwn(pages,page)?page:"dashboard";S.tab=["providers","settings","codes"].includes(q.get("tab"))?q.get("tab"):"providers";S.ipFilter=q.get("ip")||"";S.ipExact=q.get("ipId")||"";S.listFilter=q.get("list")||"";S.before=q.get("before")||"";S.search="";S.status="all";++S.requestId;S.loadingRows=false;if(S.page==="history"||S.page==="events")S[S.page]=[];updatePage();if(S.snapshot){render();if(["history","events"].includes(S.page))loadRows()}}
+function readRoute(){const [page,query=""]=location.hash.slice(1).split("?"),q=new URLSearchParams(query);S.page=Object.hasOwn(pages,page)?page:"dashboard";S.tab=["providers","settings","codes"].includes(q.get("tab"))?q.get("tab"):"providers";S.ipFilter=q.get("ip")||"";S.ipExact=q.get("ipId")||"";S.listFilter=q.get("list")||"";S.before=q.get("before")||"";S.search="";S.status="all";++S.requestId;S.loadingRows=false;if(S.page==="history"||S.page==="events")S[S.page]=[];updatePage();if(S.page==="settings"){render();if(!S.notificationDraft)loadNotificationSettings()}else if(S.snapshot){render();if(["history","events"].includes(S.page))loadRows()}}
 function updatePage(){for(const b of document.querySelectorAll(".nav[data-page]")){const active=b.dataset.page===S.page||(S.page==="events"&&b.dataset.page==="history");b.classList.toggle("active",active);if(active)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current")}$("page-title").textContent=pages[S.page][0];$("page-description").textContent=pages[S.page][1]}
-function navigate(page,options={}){S.page=page;S.search="";S.status="all";S.before="";S.ipFilter=options.ip||"";S.ipExact=options.ipId||"";S.listFilter=options.list||"";if(page==="providers")S.tab=options.tab||"providers";++S.requestId;S.loadingRows=false;saveRoute(true);updatePage();if(["history","events"].includes(page)){S[page]=[];render();loadRows()}else render()}
+function navigate(page,options={}){S.page=page;S.search="";S.status="all";S.before="";S.ipFilter=options.ip||"";S.ipExact=options.ipId||"";S.listFilter=options.list||"";if(page==="providers")S.tab=options.tab||"providers";++S.requestId;S.loadingRows=false;saveRoute(true);updatePage();if(page==="settings"){render();if(!S.notificationDraft)loadNotificationSettings();return}if(["history","events"].includes(page)){S[page]=[];render();loadRows()}else render()}
 window.addEventListener("popstate",readRoute);
 window.addEventListener("hashchange",()=>{const target=location.hash.slice(1).split("?")[0];if(target!==S.page)readRoute()});
 document.querySelectorAll(".nav[data-page]").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.page)));
+$("brand-home").addEventListener("click",()=>navigate("dashboard"));
 readRoute();
-async function load(quiet=false){if(quiet&&(dialog.open||root.contains(document.activeElement)))return;const token=++S.loadId;try{const snapshot=await api("/snapshot");if(token!==S.loadId)return;S.snapshot=snapshot;connection(true);$("event-count").textContent=snapshot.stats.unread_events||"";$("event-count").hidden=!snapshot.stats.unread_events;$("last-refresh").textContent=new Date().toLocaleTimeString("uk-UA",{hour:"2-digit",minute:"2-digit",second:"2-digit"});if(["history","events"].includes(S.page)){if(!quiet||!S.before)await loadRows();else render()}else if(!dialog.open&&(!quiet||!root.contains(document.activeElement)))render()}catch(e){if(token!==S.loadId)return;connection(false);if(!quiet)message(e.message,true);if(!S.snapshot)root.replaceChildren(el("div","empty","Не вдалося підключитися до PostgreSQL/API."))}}
-$("refresh").addEventListener("click",()=>load());
+async function load(quiet=false){if(quiet&&(dialog.open||root.contains(document.activeElement)))return;const token=++S.loadId;try{const snapshot=await api("/snapshot");if(token!==S.loadId)return;S.snapshot=snapshot;connection(true);$("event-count").textContent=snapshot.stats.unread_events||"";$("event-count").hidden=!snapshot.stats.unread_events;$("last-refresh").textContent=new Date().toLocaleTimeString("uk-UA",{hour:"2-digit",minute:"2-digit",second:"2-digit"});if(S.page==="settings"){if(!S.notificationDraft)loadNotificationSettings();return}if(["history","events"].includes(S.page)){if(!quiet||!S.before)await loadRows();else render()}else if(!dialog.open&&(!quiet||!root.contains(document.activeElement)))render()}catch(e){if(token!==S.loadId)return;connection(false);if(!quiet)message(e.message,true);if(!S.snapshot&&S.page!=="settings")root.replaceChildren(el("div","empty","Не вдалося підключитися до PostgreSQL/API."))}}
+$("refresh").addEventListener("click",()=>S.page==="settings"?(S.notificationDirty&&!confirm("Скасувати незбережені зміни?")?null:loadNotificationSettings(true)):load());
 const pending=new Set();
 async function mutate(path,body,success){if(pending.has(path))return;pending.add(path);try{const r=await api(path,"POST",body);message(typeof success==="function"?success(r):success);await load();return r}catch(e){message(e.message,true);return null}finally{pending.delete(path)}}
 function queue(path){return mutate(path,undefined,r=>r.queued?`Поставлено в чергу: ${r.queued}`:"Немає активних сумісних списків або IP")}
@@ -83,7 +87,7 @@ function activeState(s){return s.monitoring_active??!!(activeList(findList(s.blo
 function searchMatch(...values){return !S.search||values.some(v=>String(v??"").toLowerCase().includes(S.search.toLowerCase()))}
 function searchBox(placeholder){const i=el("input");i.placeholder=placeholder;i.setAttribute("aria-label",placeholder);i.value=S.search;i.type="search";i.id="main-search";i.addEventListener("input",()=>{S.search=i.value;const pos=i.selectionStart;render();const n=$("main-search");if(n){n.focus();try{n.setSelectionRange(pos,pos)}catch{}}});return i}
 function metric(label,value,sub,tone="",ico="activity"){return append(el("div",`metric ${tone}`),append(el("div","metric-label"),label,icon(ico)),el("strong","",value),el("div","sub",sub))}
-function render(){if(!S.snapshot)return;root.replaceChildren();if(S.page==="dashboard")renderDashboard();else if(S.page==="ips")renderIps();else if(S.page==="providers")renderProviders();else renderHistory()}
+function render(){if(S.page==="settings"){root.replaceChildren();renderNotifications();return}if(!S.snapshot)return;root.replaceChildren();if(S.page==="dashboard")renderDashboard();else if(S.page==="ips")renderIps();else if(S.page==="providers")renderProviders();else renderHistory()}
 function errors(s){return s.last_result_type&&!["listed","not_listed"].includes(s.last_result_type)}
 function stateBadge(s){return append(el("div","badge-stack"),badge(s.current_status),!activeState(s)?badge("unknown","Моніторинг вимкнено"):null,errors(s)?badge(s.last_result_type):null)}
 function safeDelist(b,ip){const template=b?.delisting_url;if(!template)return null;try{const u=new URL(template.replaceAll("{ip}",encodeURIComponent(ip)));if(!["https:","http:"].includes(u.protocol)||u.username||u.password||u.href.includes("%7B")||u.href.includes("%7D"))return null;return u.href}catch{return null}}
@@ -170,4 +174,86 @@ form.addEventListener("submit",async e=>{
   const r=await api(cfg.path,"POST",payload);dialog.close();message(type==="bulk"?`Додано ${r.inserted}; пропущено ${r.skipped}. PTR у черзі: ${r.ptr_queued??r.inserted}.`:"Збережено");await load();
  }catch(e){$("form-error").textContent=e.message;$("form-error").hidden=false}finally{$("save").disabled=false}
 });
+
+// Global notification settings. Edit a local draft and save it atomically.
+function applyNotificationConfig(config){
+ S.notificationConfig=config;S.notificationDraft={enabled:config.enabled,times:[...config.times],
+  recipients:config.recipients.map(r=>({...r}))};S.notificationDirty=false;S.notificationError=null;
+}
+async function loadNotificationSettings(force=false){
+ if(S.notificationLoading||S.notificationSaving||(!force&&S.notificationDraft))return;
+ S.notificationLoading=true;S.notificationError=null;if(S.page==="settings")render();
+ try{applyNotificationConfig(await api("/notifications"))}
+ catch(e){S.notificationError=e.message;message(e.message,true)}
+ finally{S.notificationLoading=false;if(S.page==="settings")render()}
+}
+function dirtyNotification(rerender=true){S.notificationDirty=true;if(rerender)render()}
+function validReportEmail(value){return value.length<=254&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)}
+async function saveNotifications(){
+ if(S.notificationSaving||!S.notificationDraft)return;
+ const d=S.notificationDraft;
+ if(new Set(d.times).size!==d.times.length){message("Час надсилання не повинен повторюватися.",true);return}
+ if(d.enabled&&!d.times.length){message("Додайте хоча б один час або вимкніть звіти.",true);return}
+ S.notificationSaving=true;render();
+ try{const config=await api("/notifications","POST",d);applyNotificationConfig(config);message("Налаштування сповіщень збережено")}
+ catch(e){message(e.message,true)}
+ finally{S.notificationSaving=false;if(S.page==="settings")render()}
+}
+function notificationTimeSelect(max,value,label,onChange){
+ const n=el("select");n.setAttribute("aria-label",label);
+ for(let i=0;i<=max;i++){const v=String(i).padStart(2,"0"),o=el("option","",v);o.value=v;n.append(o)}
+ n.value=value;n.addEventListener("change",()=>onChange(n.value));return n;
+}
+function renderNotifications(){
+ root.append(tabs([["notifications","Сповіщення"]],"notifications",()=>{}));
+ if(!S.notificationDraft){
+   root.append(panel("Сповіщення",append(el("div","panel-body"),
+    el("p","muted",S.notificationLoading?"Завантаження…":S.notificationError||"Налаштування недоступні"),
+    !S.notificationLoading?btn("Повторити",()=>loadNotificationSettings(true),"refresh-cw",{text:true}):null)));return
+ }
+ const d=S.notificationDraft,c=S.notificationConfig,disabled=S.notificationSaving||S.notificationLoading;
+ const wrap=el("div","notification-settings");
+ const bar=append(el("div","notification-main-row"),el("div","cell-primary","Надсилання звітів"),
+   btn(d.enabled?"Увімкнено":"Вимкнено",()=>{d.enabled=!d.enabled;dirtyNotification()},d.enabled?"pause":"play",{text:true,className:d.enabled?"toggle-on":"toggle-off",disabled}));
+ wrap.append(bar);
+ if(!c.api_configured)wrap.append(el("div","notification-warning","API-ключ eSputnik не налаштовано. Додайте ESPUTNIK_API_KEY до конфігурації контейнера."));
+ const schedule=el("div","panel-body notification-schedule");
+ schedule.append(append(el("div","notification-time-label"),el("span","muted","Години"),el("span","muted","Хвилини"),el("span")));
+ d.times.forEach((value,i)=>{
+   const [h,m]=value.split(":");
+   const hour=notificationTimeSelect(23,h,"Години "+(i+1),v=>{d.times[i]=v+":"+d.times[i].split(":")[1];dirtyNotification()});
+   const minute=notificationTimeSelect(59,m,"Хвилини "+(i+1),v=>{d.times[i]=d.times[i].split(":")[0]+":"+v;dirtyNotification()});
+   hour.disabled=minute.disabled=disabled;
+   schedule.append(append(el("div","notification-time-row"),hour,minute,
+    btn("Видалити час",()=>{d.times.splice(i,1);dirtyNotification()},"trash-2",{disabled})));
+ });
+ if(new Set(d.times).size!==d.times.length)schedule.append(el("p","notification-warning","Час надсилання не повинен повторюватися."));
+ schedule.append(btn("Додати час",()=>{let t="12:00";if(d.times.includes(t)){for(let i=0;i<1440;i++){const q=String(Math.floor(i/60)).padStart(2,"0")+":"+String(i%60).padStart(2,"0");if(!d.times.includes(q)){t=q;break}}}d.times.push(t);dirtyNotification()},"plus",{text:true,disabled:disabled||d.times.length>=1440}),
+  el("p","muted","Щодня, лише за наявності IP у списках. Часовий пояс Europe/Kyiv."));
+ wrap.append(panel("Розклад",schedule));
+ const recipients=el("div","panel-body notification-recipients");
+ d.recipients.forEach((r,i)=>{
+   recipients.append(append(el("div","notification-recipient"),primary(r.email,r.enabled?"Активний":"Призупинено"),
+     actions(btn(r.enabled?"Призупинити отримувача":"Активувати отримувача",()=>{r.enabled=!r.enabled;dirtyNotification()},r.enabled?"pause":"play",{small:true,disabled,className:r.enabled?"toggle-on":"toggle-off"}),
+       btn("Видалити отримувача",()=>{d.recipients.splice(i,1);dirtyNotification()},"trash-2",{small:true,disabled}))));
+ });
+ const email=el("input");email.type="email";email.placeholder="Email отримувача";email.id="notification-email";email.setAttribute("aria-label","Email отримувача");email.disabled=disabled;
+ const add=()=>{
+   const value=email.value.trim().toLowerCase();
+   if(!validReportEmail(value)){message("Некоректна email-адреса",true);email.focus();return}
+   if(d.recipients.some(r=>r.email.toLowerCase()===value)){message("Цей отримувач уже існує",true);return}
+   d.recipients.push({email:value,enabled:true});dirtyNotification();$("notification-email")?.focus()
+ };
+ email.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();add()}});
+ recipients.append(append(el("div","notification-add-email"),email,btn("Додати отримувача",add,"plus",{primary:true,disabled})));
+ if(!d.recipients.length)recipients.append(el("p","muted","Додайте email-адреси отримувачів."));
+ wrap.append(panel("Отримувачі",recipients));
+ wrap.append(append(el("div","notification-save-row"),el("span","muted",S.notificationDirty?"Є незбережені зміни":""),
+  btn("Скасувати зміни",()=>{applyNotificationConfig(c);render()},"x",{text:true,disabled:disabled||!S.notificationDirty}),
+  btn(S.notificationSaving?"Збереження…":"Зберегти",()=>saveNotifications(),"save",{text:true,primary:true,disabled:disabled||!S.notificationDirty})));
+ const status={queued:"Сформовано",empty:"Немає блокувань",no_recipients:"Немає отримувачів",no_key:"Немає API-ключа"};
+ const recent=(c.recent||[]).map(r=>[new Date(r.report_at).toLocaleString("uk-UA",{timeZone:"Europe/Kyiv",dateStyle:"short",timeStyle:"short"}),status[r.status]||r.status,r.affected_ip_count,r.sent,r.pending,r.errors]);
+ wrap.append(panel("Останні звіти",table(["Час","Стан","IP","Прийнято API","У черзі","Помилки"],recent,"Звіти ще не формувалися.")));
+ root.append(wrap);
+}
 load();setInterval(()=>load(true),20000);

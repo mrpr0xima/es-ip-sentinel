@@ -1,6 +1,7 @@
 mod api;
 mod dns;
 mod worker;
+mod notifications;
 
 use actix_files::Files;
 use actix_web::{web, App, HttpServer, middleware::DefaultHeaders};
@@ -27,6 +28,7 @@ async fn main() -> Result<()> {
     sqlx::migrate!("./migrations").run(&pool).await?;
     let state = AppState { pool, resolver: env_or("DNS_RESOLVER", "unbound:5353") };
     let worker_task = tokio::spawn(worker::run(state.clone()));
+    let notification_task = tokio::spawn(notifications::run(state.clone()));
     let bind_address = env_or("BIND_ADDRESS", "127.0.0.1:8080");
     let static_dir = env_or("STATIC_DIR", "./static");
     tracing::info!(bind = %bind_address, "IP Sentinel started");
@@ -43,6 +45,7 @@ async fn main() -> Result<()> {
             .service(Files::new("/", &static_dir).index_file("index.html"))
     }).workers(1).bind(bind_address)?.run().await;
     worker_task.abort();
+    notification_task.abort();
     result?;
     Ok(())
 }

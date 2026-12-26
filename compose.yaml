@@ -1,5 +1,6 @@
 services:
   app:
+    container_name: ip-sentinel-ui
     image: es-ip-sentinel:local
     build:
       context: .
@@ -12,10 +13,12 @@ services:
         condition: service_started
     environment:
       DATABASE_URL: "postgresql://es-ip-sentinel:${POSTGRES_PASSWORD:?Set an URL-safe POSTGRES_PASSWORD in .env}@postgres:5432/es-ip-sentinel"
+      ESPUTNIK_API_KEY: "${ESPUTNIK_API_KEY:-}"
       DNS_RESOLVER: unbound:5353
       BIND_ADDRESS: 0.0.0.0:8080
       STATIC_DIR: /app/static
-      RUST_LOG: "info,sqlx=warn,hickory_resolver=off,hickory_proto=off"
+      #RUST_LOG: "info,sqlx=warn,hickory_resolver=off,hickory_proto=off"
+      RUST_LOG: "${RUST_LOG:-info}" # Default log level
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"
     networks:
@@ -36,6 +39,7 @@ services:
       start_period: 30s
 
   postgres:
+    container_name: ip-sentinel-db
     image: postgres:18-alpine
     restart: unless-stopped
     environment:
@@ -72,6 +76,7 @@ services:
       start_period: 15s
 
   unbound:
+    container_name: ip-sentinel-unbound
     image: es-ip-sentinel-unbound:local
     build:
       context: ./unbound
