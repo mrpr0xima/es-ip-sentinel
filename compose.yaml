@@ -17,7 +17,6 @@ services:
       DNS_RESOLVER: unbound:5353
       BIND_ADDRESS: 0.0.0.0:8080
       STATIC_DIR: /app/static
-      #RUST_LOG: "info,sqlx=warn,hickory_resolver=off,hickory_proto=off"
       RUST_LOG: "${RUST_LOG:-info}" # Default log level
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"
@@ -33,7 +32,7 @@ services:
       - no-new-privileges:true
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
-      interval: 30s
+      interval: 60s
       timeout: 5s
       retries: 5
       start_period: 30s

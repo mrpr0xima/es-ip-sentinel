@@ -240,25 +240,65 @@ async fn deliver(pool:&PgPool,client:&reqwest::Client,key:&str,job:Job)->Result<
         .bind(job.id).bind(status).bind(err).bind(delay).execute(pool).await?;
     Ok(())
 }
+// Determine the next due calendar minute or durable outbox operation in PG.
+// Use a 30s fallback to tolerate missed NOTIFY, clock changes and DST transitions.
+// No SQL transaction, UPDATE or claim runs while there is no work due.
+async fn next_work(pool: &PgPool, has_key: bool) -> Result<Duration> {
+    let seconds: f64 = sqlx::query_scalar("WITH t AS (
+        SELECT clock_timestamp() AS utc_now, clock_timestamp() AT TIME ZONE 'Europe/Kyiv' AS local_now
+    ), slots AS (
+        SELECT date_trunc('day',t.local_now)+d.day_offset*interval '1 day'+s.minute_of_day*interval '1 minute' AS slot,t.local_now
+        FROM t CROSS JOIN generate_series(0,1) d(day_offset)
+        CROSS JOIN notification_schedule s JOIN notification_settings n ON n.id=1 AND n.enabled
+    )
+    SELECT LEAST(30::float8,
+        COALESCE((SELECT min(EXTRACT(epoch FROM (slot-local_now)))::float8 FROM slots
+            WHERE slot>=date_trunc('minute',local_now)
+              AND NOT EXISTS (SELECT 1 FROM notification_runs r WHERE r.local_slot=slots.slot)),30::float8),
+        COALESCE((SELECT min(EXTRACT(epoch FROM (
+            CASE WHEN o.status='pending' THEN LEAST(o.next_attempt_at,o.expires_at)
+                 ELSE o.claimed_at+interval '2 minutes' END - t.utc_now)))::float8
+            FROM notification_outbox o CROSS JOIN t
+            WHERE $1 AND o.status IN ('pending','sending')),30::float8))")
+        .bind(has_key).fetch_one(pool).await?;
+    Ok(Duration::from_secs_f64(seconds.clamp(0.0,30.0)))
+}
+
 pub async fn run(state:AppState) {
     let client=match reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build() {
         Ok(c)=>c,Err(_)=>{tracing::error!("Notification HTTP client unavailable");return;}
     };
+    let mut listener = crate::wakeup::connect(&state.pool, "ip_sentinel_notifications").await;
     loop {
         let key=api_key();
-        if queue_slot(&state.pool,key.is_some()).await.is_err() {tracing::warn!("Notification report scheduling failed");}
+        let delay=match next_work(&state.pool,key.is_some()).await {
+            Ok(delay)=>delay,
+            Err(_)=>{tracing::warn!("Notification scheduling query failed");Duration::from_secs(30)}
+        };
+        if !delay.is_zero() {
+            crate::wakeup::wait(&mut listener,delay).await;
+            if listener.is_none() {
+                listener=crate::wakeup::connect(&state.pool,"ip_sentinel_notifications").await;
+            }
+            continue;
+        }
+        if queue_slot(&state.pool,key.is_some()).await.is_err() {
+            tracing::warn!("Notification report scheduling failed");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
         if let Some(key)=key {
-            // One request at a time; run slot allocation before every request.
             match claim(&state.pool).await {
                 Ok(Some(job))=>{
                     if deliver(&state.pool,&client,&key,job).await.is_err() {tracing::warn!("Notification result could not be persisted");}
                     continue;
                 },
                 Ok(None)=>{},
-                Err(_)=>tracing::warn!("Notification outbox unavailable"),
+                Err(_)=>tracing::warn!("Notification outbox unavailable")
             }
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Avoid a hot loop if another instance or a concurrent edit won the slot.
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

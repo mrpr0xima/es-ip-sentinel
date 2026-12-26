@@ -9,6 +9,19 @@ const LOCK_ID: i64 = 834_526_108;
 const BATCH_SIZE: i64 = 16;
 const CONCURRENCY: usize = 4;
 const HEALTH_TTL: Duration = Duration::from_secs(300);
+const CACHE_TTL: Duration = Duration::from_secs(60);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+const PTR_ERROR_RETRY: Duration = Duration::from_secs(60);
+const PTR_BATCH_SIZE: i64 = 16;
+const BATCH_DELAY: Duration = Duration::from_secs(3);
+const IDLE_POLL: Duration = Duration::from_secs(60);
+type PreparedCache = HashMap<i64, (Instant, Arc<Prepared>)>;
+
+pub async fn wake(pool: &PgPool, reason: &str) {
+    if sqlx::query("SELECT pg_notify('ip_sentinel_scheduler',$1)").bind(reason).execute(pool).await.is_err() {
+        tracing::warn!("Scheduler wake-up failed; timed reconciliation remains active");
+    }
+}
 
 #[derive(Clone, Debug, FromRow)]
 pub struct ListConfig {
@@ -26,6 +39,7 @@ struct Target {
     blocklist_id: i64,
     ip_address: String,
     next_check_at: chrono::DateTime<chrono::Utc>,
+    manual_requested_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Clone)]
@@ -84,6 +98,7 @@ pub async fn seed_states(pool: &PgPool) -> Result<()> {
       FROM monitored_ips i CROSS JOIN blocklists b JOIN providers p ON p.id=b.provider_id
       WHERE i.enabled AND i.archived_at IS NULL AND p.enabled AND b.enabled
         AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4) OR (b.target_type='ipv6' AND family(i.ip_address)=6))
+      AND NOT EXISTS (SELECT 1 FROM ip_blocklist_state s WHERE s.ip_id=i.id AND s.blocklist_id=b.id)
       ON CONFLICT (ip_id,blocklist_id) DO NOTHING").execute(pool).await?;
     Ok(())
 }
@@ -102,67 +117,147 @@ async fn acquire_and_run(state: &AppState) -> Result<()> {
     let locked: bool=sqlx::query_scalar("SELECT pg_try_advisory_lock($1)").bind(LOCK_ID).fetch_one(&mut *connection).await?;
     if !locked { return Ok(()); }
     tracing::info!("Scheduler acquired leader lock");
+    let mut listener = crate::wakeup::connect(&state.pool, "ip_sentinel_scheduler").await;
     let mut health: HashMap<i64,HealthCache> = HashMap::new();
+    let mut cache = PreparedCache::new();
+    let mut next_seed = Instant::now();
+    // One recovery read at leader startup; idle PTR has no periodic DB poll.
+    // A new import/manual request wakes it, then we drain the explicit queue.
+    let mut next_ptr = Some(Instant::now());
     loop {
-        // Verify the dedicated leader connection remains live.
         if sqlx::query("SELECT 1").execute(&mut *connection).await.is_err() {
-            // Close the session rather than returning a potentially locked session to the pool.
             let _=connection.close().await;
             return Err(anyhow::anyhow!("Scheduler lost leader connection"));
         }
-        let (checks,ptr)=tokio::join!(tick(state,&mut health),ptr_tick(state));
-        if ptr.is_err() { tracing::warn!("PTR enrichment iteration failed"); }
-        if let Err(e)=checks {
-            // Do not log database payloads, key placeholders or DNS question names.
-            tracing::warn!(error_type=%std::any::type_name_of_val(&e),"Scheduler iteration failed");
+        if Instant::now() >= next_seed {
+            next_seed = Instant::now() + match seed_states(&state.pool).await {
+                Ok(()) => RECONCILE_INTERVAL,
+                Err(_) => { tracing::warn!("Scheduler reconciliation failed"); BATCH_DELAY }
+            };
+            cache.retain(|_, (at,_)| at.elapsed() < CACHE_TTL);
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        let ptr_due = next_ptr.is_some_and(|at| Instant::now() >= at);
+        let (checks, ptr) = tokio::join!(
+            tick(state,&mut health,&mut cache),
+            async { if ptr_due { ptr_tick(state).await.map(Some) } else { Ok(None) } }
+        );
+        match ptr {
+            Ok(Some(count)) => next_ptr = if count >= PTR_BATCH_SIZE as usize {
+                Some(Instant::now() + BATCH_DELAY)
+            } else {
+                None
+            },
+            Ok(None) => {},
+            Err(_) => { tracing::warn!("PTR enrichment iteration failed"); next_ptr = Some(Instant::now() + PTR_ERROR_RETRY); }
+        }
+        let delay = match checks {
+            Ok(count) if count >= BATCH_SIZE as usize => BATCH_DELAY, // Drain backlog in bounded batches.
+            Ok(_) => IDLE_POLL, // At most one minute of ordinary scheduling jitter while idle.
+            Err(_) => { tracing::warn!("Scheduler iteration failed"); BATCH_DELAY }
+        }.min(next_seed.saturating_duration_since(Instant::now()))
+         .min(next_ptr.map(|at| at.saturating_duration_since(Instant::now())).unwrap_or(IDLE_POLL))
+         .max(BATCH_DELAY);
+        let earliest = Instant::now() + BATCH_DELAY;
+        // Local wake-up is independent of LISTEN availability. NOTIFY also wakes
+        // a leader in another replica; all queued intent persists in the DB.
+        let reason = tokio::select! {
+            _ = state.manual_wake.notified() => Some("manual".to_owned()),
+            _ = state.ptr_wake.notified() => Some("ptr".to_owned()),
+            reason = crate::wakeup::wait(&mut listener,delay) => reason,
+        };
+        if let Some(reason) = reason {
+            // Manual queue changes only wake the worker. Config changes invalidate
+            // prepared zones/rules and health so new settings take effect promptly.
+            if reason == "ptr" {
+                next_ptr = Some(Instant::now());
+            } else if reason != "queue" && reason != "manual" {
+                next_seed = Instant::now();
+                if reason != "ips" {
+                    cache.clear();
+                    health.clear();
+                }
+            }
+            if listener.is_none() {
+                listener = crate::wakeup::connect(&state.pool, "ip_sentinel_scheduler").await;
+                if listener.is_some() {
+                    // NOTIFY is not durable; recover once after listener reconnection.
+                    next_ptr = Some(Instant::now());
+                    next_seed = Instant::now();
+                    cache.clear();
+                    health.clear();
+                }
+            }
+            tokio::time::sleep(earliest.saturating_duration_since(Instant::now())).await;
+        } else if listener.is_none() {
+            listener = crate::wakeup::connect(&state.pool, "ip_sentinel_scheduler").await;
+            if listener.is_some() {
+                next_ptr = Some(Instant::now());
+                next_seed = Instant::now();
+                cache.clear();
+                health.clear();
+            }
+        }
     }
 }
 
-// Bounded, persistent PTR work; new IPs are inserted immediately. Restart-safe:
- // NULL ptr_checked_at means pending. Never overwrite a manually populated hostname.
-async fn ptr_tick(state:&AppState)->Result<()> {
-    let pending=sqlx::query_as::<_,(i64,String)>("SELECT id,host(ip_address) FROM monitored_ips
-        WHERE enabled AND archived_at IS NULL AND hostname='' AND ptr_checked_at IS NULL
-        ORDER BY id LIMIT 16").fetch_all(&state.pool).await?;
+// Bounded explicit PTR work. Pending intent is durable across restarts.
+// Never overwrite a manually populated hostname or clear a newer request.
+async fn ptr_tick(state:&AppState)->Result<usize> {
+    let pending=sqlx::query_as::<_,(i64,String,chrono::DateTime<chrono::Utc>)>("SELECT id,host(ip_address),ptr_requested_at FROM monitored_ips
+        WHERE enabled AND archived_at IS NULL AND hostname='' AND ptr_requested_at IS NOT NULL
+        ORDER BY id LIMIT $1").bind(PTR_BATCH_SIZE).fetch_all(&state.pool).await?;
+    let count=pending.len();
     let resolver=&state.resolver;
-    let looked_up=stream::iter(pending.into_iter().map(|(id,ip)| async move {
+    let looked_up=stream::iter(pending.into_iter().map(|(id,ip,requested_at)| async move {
         let name=match ip.parse::<IpAddr>() {
             Ok(ip)=>dns::lookup_ptr(resolver,ip).await,
             Err(_)=>None,
         };
-        (id,name)
+        (id,name,requested_at)
     })).buffer_unordered(8).collect::<Vec<_>>().await;
-    for (id,name) in looked_up {
+    for (id,name,requested_at) in looked_up {
         sqlx::query("UPDATE monitored_ips SET hostname=COALESCE($2,hostname),
-            ptr_checked_at=now(),updated_at=now()
-            WHERE id=$1 AND enabled AND archived_at IS NULL AND hostname='' AND ptr_checked_at IS NULL")
-            .bind(id).bind(name).execute(&state.pool).await?;
+            ptr_checked_at=now(),ptr_requested_at=NULL,updated_at=now()
+            WHERE id=$1 AND enabled AND archived_at IS NULL AND hostname='' AND ptr_requested_at=$3")
+            .bind(id).bind(name).bind(requested_at).execute(&state.pool).await?;
     }
-    Ok(())
+    Ok(count)
 }
 
-async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>) -> Result<()> {
-    seed_states(&state.pool).await?;
-    let targets=sqlx::query_as::<_,Target>("SELECT s.ip_id,s.blocklist_id,host(i.ip_address) AS ip_address,s.next_check_at
+async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>, cache: &mut PreparedCache) -> Result<usize> {
+    let mut targets=sqlx::query_as::<_,Target>("SELECT s.ip_id,s.blocklist_id,host(i.ip_address) AS ip_address,s.next_check_at,s.manual_requested_at
       FROM ip_blocklist_state s JOIN monitored_ips i ON i.id=s.ip_id JOIN blocklists b ON b.id=s.blocklist_id JOIN providers p ON p.id=b.provider_id
       WHERE s.next_check_at <= now() AND i.enabled AND i.archived_at IS NULL AND b.enabled AND p.enabled
       AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4) OR (b.target_type='ipv6' AND family(i.ip_address)=6))
-      ORDER BY b.priority ASC,s.next_check_at ASC LIMIT $1")
+      ORDER BY (s.manual_requested_at IS NOT NULL) DESC,s.manual_requested_at ASC NULLS LAST,b.priority ASC,s.next_check_at ASC LIMIT $1")
       .bind(BATCH_SIZE).fetch_all(&state.pool).await?;
+    let mut count=targets.len();
+    if targets.first().is_some_and(|t| t.manual_requested_at.is_some()) {
+        targets.retain(|t| t.manual_requested_at.is_some());
+        // Do not interleave ordinary lists ahead of the manual IP in this batch.
+        if targets.len()<count {count=BATCH_SIZE as usize;}
+    }
     let mut groups=BTreeMap::<i64,Vec<Target>>::new();
     for t in targets { groups.entry(t.blocklist_id).or_default().push(t); }
     for (list_id,targets) in groups {
-        let config=get_list(&state.pool,list_id).await?;
-        let prepared=match prepare(&state.pool,config.clone()).await {
-            Ok(p) => p,
-            Err(_) => {
-                record_health(&state.pool,list_id,"config_error","Provider settings or DNSBL zone are invalid.").await?;
-                for t in targets {
-                    persist(&state.pool,&t,&config,Outcome::error("config_error","Provider settings or DNSBL zone are invalid."),0,1).await?;
+        let prepared = if let Some((_,p)) = cache.get(&list_id).filter(|(at,_)| at.elapsed()<CACHE_TTL) {
+            p.clone()
+        } else {
+            let config=get_list(&state.pool,list_id).await?;
+            match prepare(&state.pool,config.clone()).await {
+                Ok(p) => {
+                    let p=Arc::new(p);
+                    cache.insert(list_id,(Instant::now(),p.clone()));
+                    p
+                },
+                Err(_) => {
+                    cache.remove(&list_id);
+                    record_health(&state.pool,list_id,"config_error","Provider settings or DNSBL zone are invalid.").await?;
+                    for t in targets {
+                        persist(&state.pool,&t,&config,Outcome::error("config_error","Provider settings or DNSBL zone are invalid."),0,1).await?;
+                    }
+                    continue;
                 }
-                continue;
             }
         };
         let fingerprint=format!("{}|{}|{}",prepared.zone,prepared.list.timeout_ms,prepared.list.settings);
@@ -183,7 +278,6 @@ async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>) -> Result
             }
             continue;
         }
-        let prepared=Arc::new(prepared);
         let results=stream::iter(targets.into_iter().map(|t| {
             let prepared=prepared.clone();
             async move {
@@ -195,7 +289,7 @@ async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>) -> Result
         })).buffer_unordered(CONCURRENCY).collect::<Vec<_>>().await;
         for result in results { result?; }
     }
-    Ok(())
+    Ok(count)
 }
 
 async fn check_one(resolver: &str, target: &Target, p: &Prepared) -> (Outcome,i32) {
@@ -242,10 +336,13 @@ async fn persist(pool: &PgPool,target: &Target,list: &ListConfig,outcome: Outcom
     sqlx::query("UPDATE ip_blocklist_state SET current_status=$3,last_result_type=$4,last_checked_at=now(),
         last_success_at=CASE WHEN $5 THEN now() ELSE last_success_at END,
         last_changed_at=CASE WHEN $6 THEN now() ELSE last_changed_at END,
-        next_check_at=GREATEST($7::timestamptz + $8::int * interval '1 second',now()+interval '1 minute'),
+        next_check_at=CASE WHEN next_check_at IS DISTINCT FROM $7::timestamptz
+            OR manual_requested_at IS DISTINCT FROM $11::timestamptz THEN next_check_at
+            ELSE GREATEST($7::timestamptz + $8::int * interval '1 second',now()+interval '1 minute') END,
+        manual_requested_at=CASE WHEN manual_requested_at IS NOT DISTINCT FROM $11::timestamptz THEN NULL ELSE manual_requested_at END,
         consecutive_errors=$9,last_result_id=$10 WHERE ip_id=$1 AND blocklist_id=$2")
         .bind(target.ip_id).bind(target.blocklist_id).bind(new_status).bind(&outcome.result_type)
-        .bind(success).bind(changed).bind(target.next_check_at.clone()).bind(list.interval_seconds).bind(errors).bind(result_id).execute(&mut *tx).await?;
+        .bind(success).bind(changed).bind(target.next_check_at.clone()).bind(list.interval_seconds).bind(errors).bind(result_id).bind(target.manual_requested_at.clone()).execute(&mut *tx).await?;
     let severity=if outcome.codes.iter().any(|c| c.notify&&c.severity=="critical") { "critical" }
         else if outcome.codes.iter().any(|c| c.notify&&c.severity=="warning") { "warning" } else { "info" };
     let event=if changed && (new_status=="listed" || previous.current_status=="listed") {

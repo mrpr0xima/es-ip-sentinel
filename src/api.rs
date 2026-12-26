@@ -1,4 +1,6 @@
 use crate::{dns, worker, AppState};
+#[path = "read_api.rs"]
+mod read_api;
 use actix_web::{web, HttpResponse, ResponseError};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -43,31 +45,50 @@ fn priority()->i32 {100}
 fn ip_target()->String {"ip".into()}
 fn true_value()->bool {true}
 
+// No custom header is required. Reject cross-origin browser writes; trusted
+// CLI requests without browser Origin metadata remain supported. This is not authentication.
+fn write_route() -> actix_web::Route {
+    web::post().guard(actix_web::guard::fn_guard(|ctx| {
+        let h=&ctx.head().headers;
+        if h.get("sec-fetch-site").and_then(|v|v.to_str().ok()).is_some_and(|v|v=="cross-site"||v=="same-site") {
+            return false;
+        }
+        if let Some(origin)=h.get("origin") {
+            let Some(host)=h.get("host").and_then(|v|v.to_str().ok()) else {return false;};
+            return origin.to_str().ok().is_some_and(|v| v==format!("http://{host}")||v==format!("https://{host}"));
+        }
+        true
+    }))
+}
+
 pub fn configure(cfg:&mut web::ServiceConfig) {
     cfg.route("/health",web::get().to(health))
         .route("/snapshot",web::get().to(snapshot))
         .route("/history",web::get().to(history))
         .route("/events",web::get().to(events))
-        .service(web::scope("").guard(actix_web::guard::fn_guard(|ctx| {
-            ctx.head().headers.get("X-ES-IP-Sentinel").and_then(|v|v.to_str().ok())==Some("1")
-        }))
-        .route("/notifications",web::get().to(crate::notifications::get_settings))
-        .route("/notifications",web::post().to(crate::notifications::save_settings))
-        .route("/providers",web::post().to(save_provider))
-        .route("/blocklists",web::post().to(save_blocklist))
-        .route("/provider-settings",web::post().to(save_setting))
-        .route("/response-codes",web::post().to(save_code))
-        .route("/ips",web::post().to(save_ip))
-        .route("/ips/bulk",web::post().to(bulk_ips))
-        .route("/ips/{id}/check",web::post().to(check_ip_now))
-        .route("/ips/{id}/ptr",web::post().to(queue_ptr))
-        .route("/providers/{id}/enabled",web::post().to(set_provider_enabled))
-        .route("/blocklists/{id}/enabled",web::post().to(set_blocklist_enabled))
-        .route("/providers/{id}/check",web::post().to(check_provider_now))
-        .route("/blocklists/{id}/check",web::post().to(check_blocklist_now))
-        .route("/events/ack-all",web::post().to(ack_all_events))
-        .route("/blocklists/{id}/test",web::post().to(test_blocklist))
-        .route("/events/{id}/ack",web::post().to(ack_event)));
+        .route("/catalog",web::get().to(read_api::catalog))
+        .route("/dashboard",web::get().to(read_api::dashboard))
+        .route("/blocklist-health",web::get().to(read_api::blocklist_health))
+        .route("/events/unread-count",web::get().to(read_api::unread))
+        .route("/ips/{id}/details",web::get().to(read_api::ip_details))
+        .route("/ips/{id}/progress",web::get().to(read_api::manual_progress))
+        // Share each resource between GET and POST, avoiding route shadowing.
+        .service(web::resource("/providers").route(web::get().to(read_api::providers)).route(write_route().to(save_provider)))
+        .service(web::resource("/provider-settings").route(web::get().to(read_api::settings)).route(write_route().to(save_setting)))
+        .service(web::resource("/response-codes").route(web::get().to(read_api::codes)).route(write_route().to(save_code)))
+        .service(web::resource("/ips").route(web::get().to(read_api::ips)).route(write_route().to(save_ip)))
+        .service(web::resource("/notifications").route(web::get().to(crate::notifications::get_settings)).route(write_route().to(crate::notifications::save_settings)))
+        .route("/blocklists",write_route().to(save_blocklist))
+        .route("/ips/bulk",write_route().to(bulk_ips))
+        .route("/ips/{id}/check",write_route().to(check_ip_now))
+        .route("/ips/{id}/ptr",write_route().to(queue_ptr))
+        .route("/providers/{id}/enabled",write_route().to(set_provider_enabled))
+        .route("/blocklists/{id}/enabled",write_route().to(set_blocklist_enabled))
+        .route("/providers/{id}/check",write_route().to(check_provider_now))
+        .route("/blocklists/{id}/check",write_route().to(check_blocklist_now))
+        .route("/events/ack-all",write_route().to(ack_all_events))
+        .route("/blocklists/{id}/test",write_route().to(test_blocklist))
+        .route("/events/{id}/ack",write_route().to(ack_event));
 }
 async fn health(state:web::Data<AppState>)->ApiResult {
     sqlx::query("SELECT 1").execute(&state.pool).await?;
@@ -87,7 +108,7 @@ async fn snapshot(state:web::Data<AppState>)->ApiResult {
         'value',CASE WHEN secret THEN NULL ELSE value END,'updated_at',updated_at) ORDER BY provider_id,key),'[]'::jsonb) FROM provider_settings").await?;
     let codes=list_json(p,"SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.blocklist_id,c.response_type,c.code),'[]'::jsonb) FROM response_codes c").await?;
     let ips=list_json(p,"SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.archived_at NULLS FIRST,x.ip_address),'[]'::jsonb) FROM
-        (SELECT id,host(ip_address) AS ip_address,hostname,description,enabled,created_at,updated_at,archived_at,ptr_checked_at FROM monitored_ips) x").await?;
+        (SELECT id,host(ip_address) AS ip_address,hostname,description,enabled,created_at,updated_at,archived_at,ptr_checked_at,ptr_requested_at FROM monitored_ips) x").await?;
     let states=list_json(p,"SELECT COALESCE(jsonb_agg(to_jsonb(x) ORDER BY x.ip_id,x.blocklist_id),'[]'::jsonb) FROM
         (SELECT s.*,r.error_message,
         (i.enabled AND i.archived_at IS NULL AND p.enabled AND b.enabled
@@ -209,6 +230,7 @@ async fn save_blocklist(state:web::Data<AppState>,v:web::Json<BlocklistInput>)->
     // Shorter intervals take effect promptly without forcing every IP to query at once.
     sqlx::query("UPDATE ip_blocklist_state SET next_check_at=LEAST(next_check_at,now()+(random()*$2::int)*interval '1 second') WHERE blocklist_id=$1")
         .bind(id).bind(v.interval_seconds).execute(&state.pool).await?;
+    worker::wake(&state.pool, "queue").await;
     result_id(id)
 }
 #[derive(Deserialize)]
@@ -267,7 +289,7 @@ async fn save_ip(state:web::Data<AppState>,v:web::Json<IpInput>)->ApiResult {
     let ip=v.ip_address.trim().parse::<IpAddr>().map_err(|_|ApiError::bad("Enter a single IPv4 or IPv6 address, not a CIDR range"))?.to_string();
     text(&v.hostname,"hostname",255,false)?;text(&v.description,"description",4000,false)?;
     let id=if let Some(id)=v.id{
-        sqlx::query_scalar("UPDATE monitored_ips SET hostname=$1,ptr_checked_at=CASE WHEN hostname<>'' AND $1='' THEN NULL ELSE ptr_checked_at END,description=$2,enabled=$3,archived_at=CASE WHEN $4 THEN COALESCE(archived_at,now()) ELSE NULL END,updated_at=now() WHERE id=$5 AND ip_address=$6::text::inet RETURNING id")
+        sqlx::query_scalar("UPDATE monitored_ips SET hostname=$1,ptr_checked_at=CASE WHEN hostname<>'' AND $1='' THEN NULL ELSE ptr_checked_at END,ptr_requested_at=CASE WHEN $1<>'' OR NOT $3 OR $4 THEN NULL ELSE ptr_requested_at END,description=$2,enabled=$3,archived_at=CASE WHEN $4 THEN COALESCE(archived_at,now()) ELSE NULL END,updated_at=now() WHERE id=$5 AND ip_address=$6::text::inet RETURNING id")
           .bind(&v.hostname).bind(&v.description).bind(v.enabled&&!v.archived).bind(v.archived).bind(id).bind(&ip).fetch_one(&state.pool).await?
     } else{
         sqlx::query_scalar("INSERT INTO monitored_ips(ip_address,hostname,description,enabled,archived_at) VALUES($1::text::inet,$2,$3,$4,CASE WHEN $5 THEN now() ELSE NULL END) RETURNING id")
@@ -293,16 +315,21 @@ async fn set_blocklist_enabled(state:web::Data<AppState>,id:web::Path<i64>,v:web
 
 // Only the selected scope is made due. Do not disable or reschedule unrelated lists.
 async fn queue_checks(state:&AppState,ip:Option<i64>,provider:Option<i64>,list:Option<i64>)->ApiResult {
-    let count=sqlx::query("INSERT INTO ip_blocklist_state(ip_id,blocklist_id,next_check_at)
-        SELECT i.id,b.id,now()
+    let count=sqlx::query("INSERT INTO ip_blocklist_state(ip_id,blocklist_id,next_check_at,manual_requested_at)
+        SELECT i.id,b.id,now(),CASE WHEN $1::bigint IS NOT NULL THEN clock_timestamp() ELSE NULL END
         FROM monitored_ips i CROSS JOIN blocklists b JOIN providers p ON p.id=b.provider_id
         WHERE i.enabled AND i.archived_at IS NULL AND p.enabled AND b.enabled
         AND ($1::bigint IS NULL OR i.id=$1) AND ($2::bigint IS NULL OR p.id=$2)
         AND ($3::bigint IS NULL OR b.id=$3)
         AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4)
           OR (b.target_type='ipv6' AND family(i.ip_address)=6))
-        ON CONFLICT (ip_id,blocklist_id) DO UPDATE SET next_check_at=now()")
+        ON CONFLICT (ip_id,blocklist_id) DO UPDATE SET next_check_at=now(),
+            manual_requested_at=COALESCE(EXCLUDED.manual_requested_at,ip_blocklist_state.manual_requested_at)")
         .bind(ip).bind(provider).bind(list).execute(&state.pool).await?.rows_affected();
+    if count > 0 {
+        if ip.is_some() { state.manual_wake.notify_one(); }
+        worker::wake(&state.pool, if ip.is_some() { "manual" } else { "queue" }).await;
+    }
     data_of(json!({"queued":count}))
 }
 #[derive(Deserialize)]
@@ -317,8 +344,9 @@ async fn check_blocklist_now(state:web::Data<AppState>,id:web::Path<i64>)->ApiRe
     queue_checks(state.get_ref(),None,None,Some(id.into_inner())).await
 }
 async fn queue_ptr(state:web::Data<AppState>,id:web::Path<i64>)->ApiResult {
-    let count=sqlx::query("UPDATE monitored_ips SET ptr_checked_at=NULL WHERE id=$1 AND hostname='' AND enabled AND archived_at IS NULL")
+    let count=sqlx::query("UPDATE monitored_ips SET ptr_requested_at=clock_timestamp() WHERE id=$1 AND hostname='' AND enabled AND archived_at IS NULL")
         .bind(id.into_inner()).execute(&state.pool).await?.rows_affected();
+    if count>0 { state.ptr_wake.notify_one(); }
     data_of(json!({"queued":count}))
 }
 async fn ack_all_events(state:web::Data<AppState>)->ApiResult {
@@ -352,9 +380,31 @@ async fn bulk_ips(state:web::Data<AppState>,v:web::Json<BulkInput>)->ApiResult {
     let mut tx=state.pool.begin().await?;
     let mut inserted=0u64;
     for ip in canonical {
-        inserted+=sqlx::query("INSERT INTO monitored_ips(ip_address) VALUES($1::text::inet) ON CONFLICT(ip_address) DO NOTHING")
+        inserted+=sqlx::query("INSERT INTO monitored_ips(ip_address,ptr_requested_at) VALUES($1::text::inet,clock_timestamp()) ON CONFLICT(ip_address) DO NOTHING")
             .bind(ip).execute(&mut *tx).await?.rows_affected();
     }
     tx.commit().await?;
+    if inserted>0 { state.ptr_wake.notify_one(); }
     data_of(json!({"inserted":inserted,"skipped":tokens.len() as u64-inserted,"ptr_queued":inserted}))
+}
+
+
+#[cfg(test)]
+mod routing_tests {
+    #[actix_web::test]
+    async fn post_without_custom_headers_reaches_validation() {
+        use actix_web::{test, web, App};
+        let pool=sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://test:test@127.0.0.1:1/test").unwrap();
+        let state=super::AppState { pool, resolver:"127.0.0.1:5353".into(), manual_wake:Default::default(), ptr_wake:Default::default() };
+        let app=test::init_service(App::new().app_data(web::Data::new(state)).configure(super::configure)).await;
+        let req=test::TestRequest::post().uri("/providers")
+            .set_json(serde_json::json!({"name":"","slug":"test"})).to_request();
+        assert_eq!(test::call_service(&app,req).await.status(),actix_web::http::StatusCode::BAD_REQUEST);
+        let req=test::TestRequest::post().uri("/providers")
+            .insert_header(("Sec-Fetch-Site","cross-site"))
+            .set_json(serde_json::json!({"name":"","slug":"test"})).to_request();
+        let status=test::call_service(&app,req).await.status();
+        assert!(status.is_client_error() && status!=actix_web::http::StatusCode::BAD_REQUEST);
+    }
 }
