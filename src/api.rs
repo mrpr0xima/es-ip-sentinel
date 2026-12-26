@@ -217,19 +217,35 @@ async fn save_blocklist(state:web::Data<AppState>,v:web::Json<BlocklistInput>)->
         let valid=v.settings.get("test_expected_codes").and_then(Value::as_array).map(|a|!a.is_empty()&&a.iter().all(|x|x.as_str().and_then(|i|i.parse::<std::net::Ipv4Addr>().ok()).is_some())).unwrap_or(false);
         if !valid{return Err(ApiError::bad("Expected test codes must be a nonempty array of IPv4 addresses"));}
     }
+    // Keep the interval update and its schedule adjustment atomic.
+    let mut tx=state.pool.begin().await?;
     let id=if let Some(id)=v.id {
+        // Lock the list before touching its per-IP state (same order as persist).
+        let old_interval:i32=sqlx::query_scalar("SELECT interval_seconds FROM blocklists WHERE id=$1 AND provider_id=$2 FOR NO KEY UPDATE")
+            .bind(id).bind(v.provider_id).fetch_one(&mut *tx).await?;
         // Keep the historical list identity attached to the original provider.
-        sqlx::query_scalar("UPDATE blocklists SET name=$1,endpoint=$2,target_type=$3,description=$4,enabled=COALESCE($5,enabled),interval_seconds=$6,timeout_ms=$7,max_retries=$8,priority=$9,settings=$10,delisting_url=COALESCE($11,delisting_url),updated_at=now() WHERE id=$12 AND provider_id=$13 RETURNING id")
+        let id:i64=sqlx::query_scalar("UPDATE blocklists SET name=$1,endpoint=$2,target_type=$3,description=$4,enabled=COALESCE($5,enabled),interval_seconds=$6,timeout_ms=$7,max_retries=$8,priority=$9,settings=$10,delisting_url=COALESCE($11,delisting_url),updated_at=now() WHERE id=$12 AND provider_id=$13 RETURNING id")
           .bind(&v.name).bind(&v.endpoint).bind(&v.target_type).bind(&v.description).bind(v.enabled).bind(v.interval_seconds)
-          .bind(v.timeout_ms).bind(v.max_retries).bind(v.priority).bind(&v.settings).bind(v.delisting_url.as_deref()).bind(id).bind(v.provider_id).fetch_one(&state.pool).await?
+          .bind(v.timeout_ms).bind(v.max_retries).bind(v.priority).bind(&v.settings).bind(v.delisting_url.as_deref()).bind(id).bind(v.provider_id).fetch_one(&mut *tx).await?;
+        if old_interval != v.interval_seconds {
+            // Checked pairs follow the new interval from their last actual result.
+            // Never postpone an explicit single-IP request. Keep the first check
+            // spread out for new pairs; only bring it forward when necessary.
+            sqlx::query("UPDATE ip_blocklist_state SET next_check_at=CASE
+                WHEN last_checked_at IS NULL AND next_check_at>now()+$2::int*interval '1 second'
+                    THEN now()+(random()*$2::int)*interval '1 second'
+                WHEN last_checked_at IS NULL THEN next_check_at
+                ELSE last_checked_at+$2::int*interval '1 second' END
+                WHERE blocklist_id=$1 AND manual_requested_at IS NULL")
+                .bind(id).bind(v.interval_seconds).execute(&mut *tx).await?;
+        }
+        id
     } else {
         sqlx::query_scalar("INSERT INTO blocklists(name,endpoint,target_type,description,enabled,interval_seconds,timeout_ms,max_retries,priority,settings,delisting_url,provider_id) VALUES($1,$2,$3,$4,COALESCE($5,false),$6,$7,$8,$9,$10,COALESCE($11,''),$12) RETURNING id")
           .bind(&v.name).bind(&v.endpoint).bind(&v.target_type).bind(&v.description).bind(v.enabled).bind(v.interval_seconds)
-          .bind(v.timeout_ms).bind(v.max_retries).bind(v.priority).bind(&v.settings).bind(v.delisting_url.as_deref()).bind(v.provider_id).fetch_one(&state.pool).await?
+          .bind(v.timeout_ms).bind(v.max_retries).bind(v.priority).bind(&v.settings).bind(v.delisting_url.as_deref()).bind(v.provider_id).fetch_one(&mut *tx).await?
     };
-    // Shorter intervals take effect promptly without forcing every IP to query at once.
-    sqlx::query("UPDATE ip_blocklist_state SET next_check_at=LEAST(next_check_at,now()+(random()*$2::int)*interval '1 second') WHERE blocklist_id=$1")
-        .bind(id).bind(v.interval_seconds).execute(&state.pool).await?;
+    tx.commit().await?;
     worker::wake(&state.pool, "queue").await;
     result_id(id)
 }

@@ -1,6 +1,6 @@
 services:
   app:
-    container_name: ip-sentinel-ui
+    container_name: ip-sentinel-app
     image: es-ip-sentinel:local
     build:
       context: .

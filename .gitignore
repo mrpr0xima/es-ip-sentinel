@@ -4,5 +4,6 @@
 /tmp
 /update
 .env
+compose.override.yaml
 *.dump
 *.zip

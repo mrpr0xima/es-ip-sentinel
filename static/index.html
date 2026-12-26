@@ -1,51 +1,166 @@
 <!doctype html>
 <html lang="uk" data-theme="dark">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
-<title>IP-Sentinel</title>
-<link rel="stylesheet" href="/style.css">
-<script defer src="/app.js?v=3"></script>
-</head>
-<body>
-<div class="shell">
-  <header class="global-header">
-    <button id="toggle-sidebar" class="header-icon hamburger" type="button" title="Розгорнути меню" aria-label="Розгорнути меню" aria-expanded="false" aria-controls="sidebar"><span></span><span></span><span></span></button>
-    <button id="theme-toggle" type="button" class="header-icon" title="Змінити тему" aria-label="Змінити тему"><span id="theme-icon"></span></button>
-    <button type="button" class="brand" id="brand-home" title="Дашборд" aria-label="Дашборд"><span class="brand-mark" data-icon="shield-check" aria-hidden="true"></span><strong>IP-Sentinel</strong></button>
-  </header>
-  <aside class="sidebar" id="sidebar" aria-label="Бічне меню">
-    <nav aria-label="Головне меню">
-      <button class="nav active" data-page="dashboard" type="button" title="Огляд"><span data-icon="layout-dashboard"></span><span class="nav-label">Огляд</span></button>
-      <button class="nav" data-page="ips" type="button" title="IP-адреси"><span data-icon="network"></span><span class="nav-label">IP-адреси</span></button>
-      <button class="nav" data-page="providers" type="button" title="Провайдери та DNSBL-списки"><span data-icon="server"></span><span class="nav-label">Провайдери</span></button>
-      <button class="nav" data-page="history" type="button" title="Історія та події"><span data-icon="history"></span><span class="nav-label">Історія та події</span><span id="event-count" class="unread-count" hidden></span></button>
-    </nav>
-    <div class="sidebar-footer">
-      <button type="button" class="nav utility-nav" data-page="settings" title="Налаштування" aria-label="Налаштування"><span data-icon="gear"></span></button>
-      <div id="connection" class="connection pending" role="status" tabindex="0" title="Підключення до API" aria-label="Підключення до API"><span data-icon="activity"></span></div>
-    </div>
-  </aside>
-  <main>
-    <header class="topbar">
-      <div><h1 id="page-title">Огляд</h1><p id="page-description">Поточна репутація IP</p></div>
-      <div class="top-actions">
-        <time id="last-refresh" class="last-refresh"></time>
-        <button id="refresh" class="button icon-button" type="button" title="Оновити дані" aria-label="Оновити дані"><span data-icon="refresh-cw"></span></button>
-      </div>
-    </header>
-    <div id="notice" role="status" aria-live="polite" hidden></div>
-    <section id="content" aria-label="Вміст сторінки"><p class="muted">Завантаження даних…</p></section>
-  </main>
-</div>
-<dialog id="editor">
-  <form id="editor-form">
-    <header class="dialog-header"><h2 id="editor-title">Редагування</h2><button type="button" class="button icon-button" id="cancel-top" title="Закрити" aria-label="Закрити"><span data-icon="x"></span></button></header>
-    <div id="fields" class="fields"></div>
-    <div id="form-error" role="alert" hidden></div>
-    <footer class="dialog-footer"><button type="button" class="button" id="cancel">Скасувати</button><button type="submit" class="button primary" id="save"><span data-icon="save"></span>Зберегти</button></footer>
-  </form>
-</dialog>
-</body>
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="color-scheme" content="dark light" />
+        <title>IP-Sentinel</title>
+        <link rel="stylesheet" href="/style.css?v=4" />
+        <script defer src="/app.js?v=4"></script>
+    </head>
+    <body>
+        <div class="shell">
+            <header class="global-header">
+                <button
+                    id="toggle-sidebar"
+                    class="header-icon hamburger"
+                    type="button"
+                    title="Розгорнути меню"
+                    aria-label="Розгорнути меню"
+                    aria-expanded="false"
+                    aria-controls="sidebar"
+                >
+                    <span></span><span></span><span></span>
+                </button>
+                <button
+                    id="theme-toggle"
+                    type="button"
+                    class="header-icon"
+                    title="Змінити тему"
+                    aria-label="Змінити тему"
+                >
+                    <span id="theme-icon"></span>
+                </button>
+                <button
+                    type="button"
+                    class="brand"
+                    id="brand-home"
+                    title="Дашборд"
+                    aria-label="Дашборд"
+                >
+                    <span
+                        class="brand-mark"
+                        data-icon="shield-check"
+                        aria-hidden="true"
+                    ></span
+                    ><strong>IP-Sentinel</strong>
+                </button>
+            </header>
+            <aside class="sidebar" id="sidebar" aria-label="Бічне меню">
+                <nav aria-label="Головне меню">
+                    <button
+                        class="nav active"
+                        data-page="dashboard"
+                        type="button"
+                        title="Дашборд"
+                    >
+                        <span data-icon="layout-dashboard"></span
+                        ><span class="nav-label">Дашборд</span>
+                    </button>
+                    <button
+                        class="nav"
+                        data-page="ips"
+                        type="button"
+                        title="IP-адреси"
+                    >
+                        <span data-icon="network"></span
+                        ><span class="nav-label">IP-адреси</span>
+                    </button>
+                    <button
+                        class="nav"
+                        data-page="providers"
+                        type="button"
+                        title="Провайдери та DNSBL-списки"
+                    >
+                        <span data-icon="server"></span
+                        ><span class="nav-label">Провайдери</span>
+                    </button>
+                    <button
+                        class="nav"
+                        data-page="history"
+                        type="button"
+                        title="Історія та події"
+                    >
+                        <span data-icon="history"></span
+                        ><span class="nav-label">Історія та події</span
+                        ><span
+                            id="event-count"
+                            class="unread-count"
+                            hidden
+                        ></span>
+                    </button>
+                </nav>
+                <div class="sidebar-footer">
+                    <button
+                        type="button"
+                        class="nav utility-nav"
+                        data-page="settings"
+                        title="Налаштування"
+                        aria-label="Налаштування"
+                    >
+                        <span data-icon="gear"></span>
+                    </button>
+                    <div
+                        id="connection"
+                        class="connection pending"
+                        role="status"
+                        tabindex="0"
+                        title="Підключення до API"
+                        aria-label="Підключення до API"
+                    >
+                        <span data-icon="activity"></span>
+                    </div>
+                </div>
+            </aside>
+            <main>
+                <header class="topbar">
+                    <div>
+                        <h1 id="page-title">Огляд</h1>
+                        <p id="page-description">Поточна репутація IP</p>
+                    </div>
+                    <div class="top-actions">
+                        <time id="last-refresh" class="last-refresh"></time>
+                        <button
+                            id="refresh"
+                            class="button icon-button"
+                            type="button"
+                            title="Оновити дані"
+                            aria-label="Оновити дані"
+                        >
+                            <span data-icon="refresh-cw"></span>
+                        </button>
+                    </div>
+                </header>
+                <div id="notice" role="status" aria-live="polite" hidden></div>
+                <section id="content" aria-label="Вміст сторінки">
+                    <p class="muted">Завантаження даних…</p>
+                </section>
+            </main>
+        </div>
+        <dialog id="editor">
+            <form id="editor-form">
+                <header class="dialog-header">
+                    <h2 id="editor-title">Редагування</h2>
+                    <button
+                        type="button"
+                        class="button icon-button"
+                        id="cancel-top"
+                        title="Закрити"
+                        aria-label="Закрити"
+                    >
+                        <span data-icon="x"></span>
+                    </button>
+                </header>
+                <div id="fields" class="fields"></div>
+                <div id="form-error" role="alert" hidden></div>
+                <footer class="dialog-footer">
+                    <button type="button" class="button" id="cancel">
+                        Скасувати</button
+                    ><button type="submit" class="button primary" id="save">
+                        <span data-icon="save"></span>Зберегти
+                    </button>
+                </footer>
+            </form>
+        </dialog>
+    </body>
 </html>

@@ -30,7 +30,6 @@ pub struct ListConfig {
     pub endpoint: String,
     pub timeout_ms: i32,
     pub max_retries: i32,
-    pub interval_seconds: i32,
     pub settings: Value,
 }
 #[derive(Clone, Debug, FromRow)]
@@ -39,6 +38,7 @@ struct Target {
     blocklist_id: i64,
     ip_address: String,
     next_check_at: chrono::DateTime<chrono::Utc>,
+    interval_seconds: i32,
     manual_requested_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -56,7 +56,7 @@ struct HealthCache {
 }
 
 pub async fn get_list(pool: &PgPool, id: i64) -> Result<ListConfig> {
-    Ok(sqlx::query_as::<_,ListConfig>("SELECT id,provider_id,endpoint,timeout_ms,max_retries,interval_seconds,settings FROM blocklists WHERE id=$1")
+    Ok(sqlx::query_as::<_,ListConfig>("SELECT id,provider_id,endpoint,timeout_ms,max_retries,settings FROM blocklists WHERE id=$1")
         .bind(id).fetch_one(pool).await?)
 }
 
@@ -225,7 +225,7 @@ async fn ptr_tick(state:&AppState)->Result<usize> {
 }
 
 async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>, cache: &mut PreparedCache) -> Result<usize> {
-    let mut targets=sqlx::query_as::<_,Target>("SELECT s.ip_id,s.blocklist_id,host(i.ip_address) AS ip_address,s.next_check_at,s.manual_requested_at
+    let mut targets=sqlx::query_as::<_,Target>("SELECT s.ip_id,s.blocklist_id,host(i.ip_address) AS ip_address,s.next_check_at,b.interval_seconds,s.manual_requested_at
       FROM ip_blocklist_state s JOIN monitored_ips i ON i.id=s.ip_id JOIN blocklists b ON b.id=s.blocklist_id JOIN providers p ON p.id=b.provider_id
       WHERE s.next_check_at <= now() AND i.enabled AND i.archived_at IS NULL AND b.enabled AND p.enabled
       AND (b.target_type='ip' OR (b.target_type='ipv4' AND family(i.ip_address)=4) OR (b.target_type='ipv6' AND family(i.ip_address)=6))
@@ -244,7 +244,7 @@ async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>, cache: &m
             p.clone()
         } else {
             let config=get_list(&state.pool,list_id).await?;
-            match prepare(&state.pool,config.clone()).await {
+            match prepare(&state.pool,config).await {
                 Ok(p) => {
                     let p=Arc::new(p);
                     cache.insert(list_id,(Instant::now(),p.clone()));
@@ -254,7 +254,7 @@ async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>, cache: &m
                     cache.remove(&list_id);
                     record_health(&state.pool,list_id,"config_error","Provider settings or DNSBL zone are invalid.").await?;
                     for t in targets {
-                        persist(&state.pool,&t,&config,Outcome::error("config_error","Provider settings or DNSBL zone are invalid."),0,1).await?;
+                        persist(&state.pool,&t,Outcome::error("config_error","Provider settings or DNSBL zone are invalid."),0,1).await?;
                     }
                     continue;
                 }
@@ -274,7 +274,7 @@ async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>, cache: &m
         };
         if !healthy {
             for t in targets {
-                persist(&state.pool,&t,&prepared.list,Outcome::error("provider_error","Provider control check is failing; reputation was not updated."),0,1).await?;
+                persist(&state.pool,&t,Outcome::error("provider_error","Provider control check is failing; reputation was not updated."),0,1).await?;
             }
             continue;
         }
@@ -284,7 +284,7 @@ async fn tick(state: &AppState, health: &mut HashMap<i64,HealthCache>, cache: &m
                 let start=Instant::now();
                 let (outcome,attempts)=check_one(&state.resolver,&t,&prepared).await;
                 let millis=start.elapsed().as_millis().min(i32::MAX as u128) as i32;
-                persist(&state.pool,&t,&prepared.list,outcome,millis,attempts).await
+                persist(&state.pool,&t,outcome,millis,attempts).await
             }
         })).buffer_unordered(CONCURRENCY).collect::<Vec<_>>().await;
         for result in results { result?; }
@@ -313,12 +313,16 @@ struct Previous {
     consecutive_errors: i32,
 }
 
-async fn persist(pool: &PgPool,target: &Target,list: &ListConfig,outcome: Outcome,duration_ms: i32,attempts: i32) -> Result<()> {
+async fn persist(pool: &PgPool,target: &Target,outcome: Outcome,duration_ms: i32,attempts: i32) -> Result<()> {
     let mut tx=pool.begin().await?;
+    // Use the current configured interval, not a potentially stale prepared
+    // DNSBL configuration. Lock the list first, as in save_blocklist.
+    let interval_seconds:i32=sqlx::query_scalar("SELECT interval_seconds FROM blocklists WHERE id=$1 FOR SHARE")
+        .bind(target.blocklist_id).fetch_one(&mut *tx).await?;
     let previous=sqlx::query_as::<_,Previous>("SELECT current_status,last_result_type,consecutive_errors FROM ip_blocklist_state WHERE ip_id=$1 AND blocklist_id=$2 FOR UPDATE")
         .bind(target.ip_id).bind(target.blocklist_id).fetch_one(&mut *tx).await?;
-    let result_id: i64=sqlx::query_scalar("INSERT INTO check_results(ip_id,blocklist_id,result_type,raw_response,duration_ms,error_message,attempts)
-        VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id")
+    let (result_id,checked_at):(i64,chrono::DateTime<chrono::Utc>)=sqlx::query_as("INSERT INTO check_results(ip_id,blocklist_id,result_type,raw_response,duration_ms,error_message,attempts,checked_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()) RETURNING id,checked_at")
         .bind(target.ip_id).bind(target.blocklist_id).bind(&outcome.result_type).bind(&outcome.raw_response)
         .bind(duration_ms).bind(&outcome.error_message).bind(attempts).fetch_one(&mut *tx).await?;
     for code in &outcome.codes {
@@ -331,18 +335,20 @@ async fn persist(pool: &PgPool,target: &Target,list: &ListConfig,outcome: Outcom
     let new_status=if success { outcome.result_type.as_str() } else { previous.current_status.as_str() };
     let changed=previous.current_status!=new_status;
     let errors=if success { 0 } else { previous.consecutive_errors.saturating_add(1) };
-    // Schedule from the prior planned time to preserve the spread, but skip missed intervals.
-    // Provider/unknown/config failures do not trigger extra rapid queries.
-    sqlx::query("UPDATE ip_blocklist_state SET current_status=$3,last_result_type=$4,last_checked_at=now(),
-        last_success_at=CASE WHEN $5 THEN now() ELSE last_success_at END,
-        last_changed_at=CASE WHEN $6 THEN now() ELSE last_changed_at END,
-        next_check_at=CASE WHEN next_check_at IS DISTINCT FROM $7::timestamptz
-            OR manual_requested_at IS DISTINCT FROM $11::timestamptz THEN next_check_at
-            ELSE GREATEST($7::timestamptz + $8::int * interval '1 second',now()+interval '1 minute') END,
+    // Wait the full configured interval after the actual result, including
+    // errors. A configuration change during this check must not leave a
+    // shortened schedule based on the previous result. Preserve newer
+    // single-IP requests and explicit reschedules with an unchanged interval.
+    sqlx::query("UPDATE ip_blocklist_state SET current_status=$3,last_result_type=$4,last_checked_at=$13,
+        last_success_at=CASE WHEN $5 THEN $13 ELSE last_success_at END,
+        last_changed_at=CASE WHEN $6 THEN $13 ELSE last_changed_at END,
+        next_check_at=CASE WHEN manual_requested_at IS DISTINCT FROM $11::timestamptz
+            OR (next_check_at IS DISTINCT FROM $7::timestamptz AND $8::int=$12::int) THEN next_check_at
+            ELSE $13::timestamptz+$8::int*interval '1 second' END,
         manual_requested_at=CASE WHEN manual_requested_at IS NOT DISTINCT FROM $11::timestamptz THEN NULL ELSE manual_requested_at END,
         consecutive_errors=$9,last_result_id=$10 WHERE ip_id=$1 AND blocklist_id=$2")
         .bind(target.ip_id).bind(target.blocklist_id).bind(new_status).bind(&outcome.result_type)
-        .bind(success).bind(changed).bind(target.next_check_at.clone()).bind(list.interval_seconds).bind(errors).bind(result_id).bind(target.manual_requested_at.clone()).execute(&mut *tx).await?;
+        .bind(success).bind(changed).bind(target.next_check_at.clone()).bind(interval_seconds).bind(errors).bind(result_id).bind(target.manual_requested_at.clone()).bind(target.interval_seconds).bind(checked_at).execute(&mut *tx).await?;
     let severity=if outcome.codes.iter().any(|c| c.notify&&c.severity=="critical") { "critical" }
         else if outcome.codes.iter().any(|c| c.notify&&c.severity=="warning") { "warning" } else { "info" };
     let event=if changed && (new_status=="listed" || previous.current_status=="listed") {
